@@ -1,0 +1,2457 @@
+---
+title: "The hardcore brokers - Replication package"
+author: Jacob Aagaard Lunding, Lasse Folke Henriksen, Anton Grau Larsen & Christoph
+  Houman Ellersgaard
+date: "2025-09-24"
+output: 
+  pdf_document:
+    toc: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, eval = F, tidy.opts = list(width.cutoff=70), tidy = TRUE)
+```
+
+\clearpage
+
+# Disclaimer: Partial vs full replication package
+Since our data-use agreement with Statistics Denmark prohibits direct sharing of analytical data, we share here only the analysis code and the code for figures and tables.
+
+To obtain a full replication, interested parties may apply to Statistics Denmark (https://www.dst.dk/en/TilSalg/Forskningsservice/Dataadgang/) for access to the data (project 706264) and the replication package that can be run from the folder names "/replication".
+
+# Multi dimensional firm ranking
+Running `source("5_multidim_rank_firms_and_group.R", echo = F)` will produce a rank of firms based on a principal component analysis of the variables revenue, employees and assets
+```{r}
+#source("5_multidim_rank_firms_and_group.R", echo = F)
+```
+
+the code from this file is reproduced here:
+  
+```{r}
+library(tidyverse)
+library(data.table)
+source("functions/0_functions.R", echo = F)
+library(FactoMineR)
+library(factoextra)
+firm_data                <- fread("data/firmdata/firm_data.csv")
+
+
+### Rank firm
+firm_data <- split(firm_data, f = firm_data$year)
+
+firm_data <- pbapply::pblapply(firm_data, function(x)
+{
+  pca.res <- x %>% select(gf_ansatte_inklejer, gf_oms, gf_egul) %>% PCA(., graph = F) %>% get_pca_ind()
+  
+  set.seed(12345)
+  x$randomoder_cvr <- sample(1:nrow(x))
+  x$pca1 <- pca.res$coord[,1]
+  x$pca2 <- pca.res$coord[,2]
+  x$pca3 <- pca.res$coord[,3]
+  setorder(x, randomoder_cvr)
+  setorder(x, -pca1)
+  x$pca1_rank <- 1:nrow(x)
+  setorder(x, randomoder_cvr)
+  setorder(x, -pca2)
+  x$pca2_rank <- 1:nrow(x)
+  setorder(x, randomoder_cvr)
+  setorder(x, -pca3)
+  x$pca3_rank <- 1:nrow(x)
+  x
+}) %>% bind_rows
+
+
+firm_data$pca1_rank_not_black <- NA
+setDT(firm_data)
+setorder(firm_data, pca1_rank)
+firm_data <- firm_data %>% dplyr::group_by(year, black_list) %>% dplyr::mutate(pca1_rank_not_black = 1:n()) %>% mutate(pca1_rank_not_black = ifelse(black_list, NA, pca1_rank_not_black))
+
+firm_data$pca1_rank_minus_publ <- NA
+setDT(firm_data)
+setorder(firm_data, pca1_rank_not_black, na.last = T)
+firm_data <- firm_data %>% dplyr::group_by(year, publ_priv) %>% dplyr::mutate(pca1_rank_minus_publ = 1:n()) %>% dplyr::mutate(pca1_rank_minus_publ = ifelse(publ_priv == "Public", NA, pca1_rank_minus_publ))
+
+# load the corporate group register:
+koncern <- pbapply::pblapply(2009:2015, function(x) {
+  konc <- haven::read_dta(paste0("E:/rawdata/706264/Grunddata/konc", x, ".dta"))
+  konc$year <- x
+  konc
+}
+) %>% bind_rows()
+
+# and add that information to the firm_data file
+
+firm_data <- left_join(firm_data, koncern %>% mutate(CVRNR = as.numeric(CVRNR)) %>% dplyr::rename(cvrnr = CVRNR))
+setDT(firm_data)
+
+firm_data <- left_join(firm_data %>% mutate(KS_HOG_CVRNR = as.numeric(KS_HOG_CVRNR)), firm_data %>% transmute(HOVEDSAEDE_gf_branche_07 = gf_branche_07,
+                                                                                                              HOVEDSAEDE_DB07_L1L5_T = DB07_L1L5_T,
+                                                                                                              HOVEDSAEDE_pca1_rank   = pca1_rank,
+                                                                                                              HOVEDSAEDE_pca1_rank_not_black    = pca1_rank_not_black,
+                                                                                                              HOVEDSAEDE_pca1_rank_minus_publ   = pca1_rank_minus_publ,
+                                                                                                              HOVEDSAEDE_publ_priv = publ_priv,
+                                                                                                              year = year, cvrnr = cvrnr), by = c("KS_HOG_CVRNR" = "cvrnr",
+                                                                                                                                                  "year" = "year"))
+
+firm_data$is_headquater <- ifelse(firm_data$cvrnr == firm_data$KS_HOG_CVRNR, 1, 0) 
+firm_data$is_subsidiary <- ifelse(firm_data$cvrnr != firm_data$KS_HOG_CVRNR & !is.na(firm_data$KS_HOG_CVRNR), 1, 0) 
+firm_data[!is.na(KS_HOG_CVRNR), nb_subsidiaries := length(unique(cvrnr)) - 1, by = .(KS_HOG_CVRNR, year)]
+
+firm_data[nb_subsidiaries > 0, subsid_modus := names(sort(table(DB07_L1L5_T[is_headquater != 1]), decreasing =T))[1], by = .(year, KS_HOG_CVRNR)]
+firm_data$subsid_modus[firm_data$is_headquater != 1] <- NA
+
+setorder(firm_data, pca1_rank , na.last = T)
+setorder(firm_data, year)
+firm_data[nb_subsidiaries >0, subsid_highest_rank := DB07_L1L5_T[is_headquater != 1][1], by = .(year, KS_HOG_CVRNR)]
+
+##### Rank for corporate groups
+
+gc()
+firm_data$cvrnr_koncern <- ifelse(!is.na(firm_data$KS_HOG_CVRNR), firm_data$KS_HOG_CVRNR, firm_data$cvrnr)
+firm_data$is_koncern    <- ifelse(!is.na(firm_data$KS_HOG_CVRNR), 1, 0)
+
+### finding sector
+sect_rnk <-  firm_data %>% filter(year %in% 2010:2015) %>% group_by(year, cvrnr_koncern, DB07_L1L5_T) %>% dplyr::mutate(black_share = sum(black_list) / n()) %>% filter(!black_list) %>% dplyr::summarise(gf_ansatte_inklejer = sum(gf_ansatte_inklejer), gf_oms = sum(gf_oms), gf_egul = sum(gf_egul), is_koncern = any(is_koncern == 1), n = n())
+
+
+sect_rnk <- split(sect_rnk, f = sect_rnk$year)
+
+sect_rnk <- pbapply::pblapply(sect_rnk, function(x)
+{
+  pca.res <- x  %>% ungroup() %>% select(gf_ansatte_inklejer, gf_oms, gf_egul) %>% PCA(., graph = F) %>% get_pca_ind()
+  
+  x$pca1 <- pca.res$coord[,1]
+  setorder(x, -pca1)
+  x$pca1_rank <- 1:nrow(x)
+  x
+}) %>% bind_rows
+sect_rnk <- sect_rnk %>% arrange(pca1_rank)
+sect_rnk <- sect_rnk %>% group_by(year, cvrnr_koncern) %>% dplyr::summarise(sector_koncern = DB07_L1L5_T[1])
+firm_data <- left_join(firm_data, sect_rnk) 
+
+### finding sector detailed
+sect_rnk <-  firm_data %>% filter(year %in% 2010:2015) %>% group_by(year, cvrnr_koncern, gf_branche_07) %>% dplyr::mutate(black_share = sum(black_list) / n()) %>% filter(!black_list) %>% dplyr::summarise(gf_ansatte_inklejer = sum(gf_ansatte_inklejer), gf_oms = sum(gf_oms), gf_egul = sum(gf_egul), is_koncern = any(is_koncern == 1))
+
+
+sect_rnk <- split(sect_rnk, f = sect_rnk$year)
+x <- sect_rnk$`2012`
+sect_rnk <- pbapply::pblapply(sect_rnk, function(x)
+{
+  pca.res <- x %>% ungroup() %>% select(gf_ansatte_inklejer, gf_oms, gf_egul) %>% PCA(., graph = F) %>% get_pca_ind()
+  
+  x$pca1 <- pca.res$coord[,1]
+  setorder(x, -pca1)
+  x$pca1_rank <- 1:nrow(x)
+  
+  x
+}) %>% bind_rows
+
+sect_rnk <- sect_rnk %>% arrange(pca1_rank)
+sect_rnk <- sect_rnk %>% group_by(year, cvrnr_koncern) %>% dplyr::summarise(sector_koncern_det = gf_branche_07[1])
+firm_data <- left_join(firm_data, sect_rnk) 
+
+
+### finding virkform
+sect_rnk <-  firm_data %>% filter(year %in% 2010:2015) %>% group_by(year, cvrnr_koncern, virkform_lab_grp) %>% dplyr::mutate(black_share = sum(black_list) / n()) %>% filter(!black_list) %>% dplyr::summarise(gf_ansatte_inklejer = sum(gf_ansatte_inklejer), gf_oms = sum(gf_oms), gf_egul = sum(gf_egul), is_koncern = any(is_koncern == 1))
+
+
+sect_rnk <- split(sect_rnk, f = sect_rnk$year)
+
+sect_rnk <- pbapply::pblapply(sect_rnk, function(x)
+{
+  pca.res <- x %>% select(gf_ansatte_inklejer, gf_oms, gf_egul) %>% PCA(., graph = F) %>% get_pca_ind()
+  
+  x$pca1 <- pca.res$coord[,1]
+  setorder(x, -pca1)
+  x$pca1_rank <- 1:nrow(x)
+  x
+}) %>% bind_rows
+
+sect_rnk <- sect_rnk %>% arrange(pca1_rank)
+sect_rnk <- sect_rnk %>% group_by(year, cvrnr_koncern) %>% dplyr::summarise(virkform_lab_grp_koncern = virkform_lab_grp[1]) 
+firm_data <- left_join(firm_data, sect_rnk) 
+
+### finding funk_kode
+sect_rnk <-  firm_data %>% filter(year %in% 2010:2015) %>% group_by(year, cvrnr_koncern, funkkode_lab_5grp) %>% dplyr::mutate(black_share = sum(black_list) / n()) %>% filter(!black_list) %>% dplyr::summarise(gf_ansatte_inklejer = sum(gf_ansatte_inklejer), gf_oms = sum(gf_oms), gf_egul = sum(gf_egul), is_koncern = any(is_koncern == 1))
+
+
+sect_rnk <- split(sect_rnk, f = sect_rnk$year)
+
+sect_rnk <- pbapply::pblapply(sect_rnk, function(x)
+{
+  pca.res <- x %>% select(gf_ansatte_inklejer, gf_oms, gf_egul) %>% PCA(., graph = F) %>% get_pca_ind()
+  
+  x$pca1 <- pca.res$coord[,1]
+  setorder(x, -pca1)
+  x$pca1_rank <- 1:nrow(x)
+  x
+}) %>% bind_rows
+
+sect_rnk <- sect_rnk %>% arrange(pca1_rank)
+sect_rnk <- sect_rnk %>% group_by(year, cvrnr_koncern) %>% dplyr::summarise(funkkode_lab_5grp_koncern = funkkode_lab_5grp[1]) 
+firm_data <- left_join(firm_data, sect_rnk) 
+
+### finding publ_priv
+sect_rnk <-  firm_data %>% filter(year %in% 2010:2015) %>% group_by(year, cvrnr_koncern, publ_priv) %>% dplyr::mutate(black_share = sum(black_list) / n()) %>% filter(!black_list) %>% dplyr::summarise(gf_ansatte_inklejer = sum(gf_ansatte_inklejer), gf_oms = sum(gf_oms), gf_egul = sum(gf_egul), is_koncern = any(is_koncern == 1))
+
+
+sect_rnk <- split(sect_rnk, f = sect_rnk$year)
+
+sect_rnk <- pbapply::pblapply(sect_rnk, function(x)
+{
+  pca.res <- x %>% select(gf_ansatte_inklejer, gf_oms, gf_egul) %>% PCA(., graph = F) %>% get_pca_ind()
+  
+  x$pca1 <- pca.res$coord[,1]
+  setorder(x, -pca1)
+  x$pca1_rank <- 1:nrow(x)
+  x
+}) %>% bind_rows
+
+sect_rnk <- sect_rnk %>% arrange(pca1_rank)
+sect_rnk <- sect_rnk %>% group_by(year, cvrnr_koncern) %>% dplyr::summarise(publ_priv_koncern = publ_priv[1]) 
+firm_data <- left_join(firm_data, sect_rnk) 
+
+
+firm_data_koncerner <- firm_data %>% filter(year %in% 2010:2015) %>% group_by(year, cvrnr_koncern) %>% dplyr::mutate(black_share = sum(black_list) / n()) %>% filter(!black_list) %>% dplyr::summarise(gf_ansatte_inklejer = sum(gf_ansatte_inklejer), gf_oms = sum(gf_oms), gf_egul = sum(gf_egul), share_publ = sum(publ_priv == "Public", na.rm = T)/ n(), is_koncern = any(is_koncern == 1), black_share = unique(black_share))
+
+firm_data_koncerner <- split(firm_data_koncerner, f = firm_data_koncerner$year)
+
+firm_data_koncerner <- pbapply::pblapply(firm_data_koncerner, function(x)
+{
+  pca.res <- x %>% select(gf_ansatte_inklejer, gf_oms, gf_egul) %>% PCA(., graph = F) %>% get_pca_ind()
+  
+  set.seed(12345)
+  x$randomoder_koncerner <- sample(1:nrow(x))
+  x$pca1 <- pca.res$coord[,1]
+  x$pca2 <- pca.res$coord[,2]
+  x$pca3 <- pca.res$coord[,3]
+  setorder(x, randomoder_koncerner)
+  setorder(x, -pca1)
+  x$pca1_rank <- 1:nrow(x)
+  setorder(x, randomoder_koncerner)
+  setorder(x, -pca2)
+  x$pca2_rank <- 1:nrow(x)
+  setorder(x, randomoder_koncerner)
+  setorder(x, -pca3)
+  x$pca3_rank <- 1:nrow(x)
+  x
+}) %>% bind_rows
+
+firm_data_koncerner <- firm_data_koncerner %>% select(year, cvrnr_koncern, gf_ansatte_inklejer,
+                                                      gf_oms, gf_egul, share_publ, black_share, pca1_rank, pca2_rank, pca3_rank, randomoder_koncerner)
+
+firm_data_koncerner <- firm_data_koncerner %>% dplyr::rename(pca1_rank_koncern = pca1_rank, pca2_rank_koncern = pca2_rank, pca3_rank_koncern = pca3_rank, gf_ansatte_inklejer_koncern =gf_ansatte_inklejer, gf_oms_koncern=gf_oms, gf_egul_koncern=gf_egul )
+
+firm_data <- left_join(firm_data, firm_data_koncerner)
+
+firm_data <- firm_data %>% group_by(cvrnr_koncern) %>% dplyr::mutate(company_age_koncern = min(company_age, na.rm = T)) 
+firm_data$company_age_koncern[is.infinite(firm_data$company_age_koncern)] <- NA
+
+fwrite(firm_data, "data/firmdata/firm_data_withPCArank.csv")
+```
+
+# Cores and linkers analysis
+
+Running `source("9_cores_and_linkers.R", echo = F)` will produce the Core analysis etc.:
+  
+```{r}
+#source("9_cores_and_linkers.R", echo = F)
+```
+
+the code from this file is reproduced here:
+  
+```{r}
+source("functions/0_functions.R")
+library(data.table)
+library(igraph)
+library(lubridate)
+library(dplyr)
+library(tidyverse)
+library(FactoMineR)
+library(factoextra)
+load("data/yrmd_graphs.Rda")
+```
+
+## Cores
+
+Step 1: Binarization of network
+```{r}
+
+graph_bin              <- lapply(df_yrmd,
+                                 function(x) {
+                                   t <- x %>% select(X1, X2) %>% dplyr::distinct() %>%
+                                     graph_from_data_frame(., directed = F) %>%
+                                     set.edge.attribute("weight", value = 1)
+                                   t$time <- x$time
+                                   t
+                                 }
+)
+
+```
+
+Step 2: Largest component per month
+```{r}
+largest.comp           <- lapply(graph_bin, function(x) largest.component(x, cut.off = 0))
+```
+
+Here is the `largest.component()` function sourced from the `functions/0_functions.R` file
+
+```{r}
+largest.component <- function(graph, cut.off = 1, result = c("graph", "vector")){
+  is.elite.network    <- inherits(graph, "elite.network") 
+  original.names      <- V(graph)$name
+  
+  ind                 <- vector()
+  if (inherits(graph, "elite.network")) {
+    ind               <- c(ind, which(V(graph)$weighted.memberships <= cut.off))
+    graph             <- graph - ind
+  }
+  
+  cl                  <- clusters(graph)
+  ind                 <- which(cl$membership != which.max(cl$csize))
+  
+  ind                 <- unique(ind)
+  graph.com           <- graph - ind
+  graph.com$removed.vertex  <- original.names[original.names %in% V(graph.com)$name]
+  if (is.elite.network)  class(graph.com)    <- c("igraph", "elite.network")
+  out                 <- graph.com
+  
+  if (identical(match.arg(arg = result, choices = c("graph", "vector")), "vector")) {
+    out                 <- original.names %in% V(graph.com)$name
+  }
+  
+  out
+}
+```
+
+Step 3: Betweenness decomposition for local brokerage
+```{r}
+efficient_linkers      <- pbapply::pblapply(largest.comp, function(x) efficiency.reduction(graph = x, locality = 2, efficiency.tresh = 1))
+```
+
+Here is the `efficiency.reduction()` function sourced from the `functions/0_functions.R` file
+```{r}
+efficiency.reduction <- function(graph, locality = 2, efficiency.tresh = 1, print.layers = T) {
+  g                       <- graph
+  layers                  <- list()
+  kill.name               <- list()
+  i                       <- 1
+  
+  while (any((betweenness.estimate(g, cutoff = locality) / degree(g)) < efficiency.tresh | betweenness.estimate(g, cutoff = locality) == 0)) {
+    kill        <- which((betweenness.estimate(g, cutoff = locality)  / degree(g)) < efficiency.tresh |betweenness.estimate(g, cutoff = locality) == 0)
+    layers[[i]] <- V(g)[kill]
+    kill.name[[i]] <- V(g)$name[kill]
+    i           <- i + 1
+    g           <- g - kill
+  }
+  kill.name[[i]] <- V(g)$name
+  layers[[i]]    <- V(g)
+  if (print.layers) {
+    out <- list()
+    l           <- unlist(lapply(layers, length))
+    names(l)    <- paste("Round:", c(seq_along(l)))
+    out$kill_names <- kill.name
+    out$layers <- l
+    out$graph <-  g
+    out
+  }else{
+    g
+  }
+}
+```
+
+
+Step 4: Turning the network into a reach graph
+```{r}
+g.reach                <- lapply(efficient_linkers, function(x) tryCatch(get.reach(x, max = 2, type = "connect"), error = function(e)  x$graph))
+```
+
+Here is the `get.reach()` function sourced from the `functions/0_functions.R` file
+```{r}
+get.reach <- function(x, max = 2, weighted = TRUE, type = "connect") {
+  if(type == "connect"){
+    e <- lapply(1:max, function(z) connect(x$graph, z) %>% get.edgelist() %>% data.frame(., weight = z)) %>% bind_rows()
+    t <- graph_from_data_frame(e, directed = F) %>% igraph::simplify(, remove.multiple = T, edge.attr.comb = "min")
+    t$betweenness_step <- names(x$layers) %>% gsub("Round: ", "", .) %>% as.numeric() %>% max
+    t$time <- x$graph$time
+  }else{
+    sp          <- distances(x$graph)
+    #cat("\n", "Linkers: ", vcount(dg.com), "\n")
+    set        <- which(sp <= max, arr.ind = TRUE)
+    spm         <- Matrix::sparseMatrix(dims = dim(sp), i = set[, 1], j = set[, 2] , x = sp[set])
+    spm         <- as(object = spm, "dgCMatrix")
+    dimnames(spm) <- dimnames(sp)
+    t <- graph_from_adjacency_matrix(spm, mode = "max", weighted = TRUE, diag = FALSE) #? Meget sært så
+    t$betweenness_step <- names(x$layers) %>% gsub("Round: ", "", .) %>% as.numeric() %>% max
+    t$time            <- x$graph$time
+  }
+  t}
+```
+
+
+Step 5: Decomposing the network of local brokers into k-shells
+```{r}
+cores                 <- pbapply::pblapply(g.reach,
+                                           function(x) {
+                                             if(length(V(x)) ==0){
+                                               data.frame(Name = NA,
+                                                          Month = unique(x$time),
+                                                          coreness = NA,
+                                                          row.names = NULL,
+                                                          stringsAsFactors = FALSE)
+                                             }else{
+                                               tmp <- tryCatch(k.shell(x, start.level = 1, rnorm =F, steps = .5),
+                                                               error = function(e) rep(0, length(V(x)$name)))
+                                               if(!is.null(tmp)) names(tmp) <- V(x)$name
+                                               data.frame(Name = names(tmp),
+                                                          Month = unique(x$time),
+                                                          coreness = tmp,
+                                                          row.names = NULL,
+                                                          stringsAsFactors = FALSE) %>% bind_rows()
+                                             }})
+```
+
+Here is the `k.shell()` function sourced from the `functions/0_functions.R` file
+```{r}
+k.shell   <- function(graph, start.level = 0, verbose = FALSE, rnorm = T, steps = 1){
+  
+  
+  rnormalize      <- function(x){
+    x               <- 1/x
+    x               <- x/mean(x)
+    x               <- x/min(x)
+    x               <- round(x, digits = 0)
+    x
+  }
+  if(isTRUE(rnorm))  E(graph)$weight <- rnormalize(E(graph)$weight)
+  if(!isTRUE(rnorm)) E(graph)$weight <- 1/E(graph)$weight
+  
+  adj             <- get.adjacency(graph, attr = "weight", sparse = TRUE)
+  
+  level.down     <- function(x, level){
+    g            <- x
+    gs           <- Matrix::rowSums(g)
+    
+    while (any(gs <= level) & length(gs) > level) {
+      delete       <- which(gs <= level)
+      g            <- g[-delete, -delete]
+      if(is.numeric(g)) break
+      gs           <- Matrix::rowSums(g)  
+    }
+    setdiff(rownames(x), rownames(g))
+  }
+  
+  g               <- adj
+  k.score         <- 0
+  k.vector        <- rep(Inf, vcount(graph)) 
+  gs              <- Matrix::rowSums(adj)
+  
+  if (start.level < min(gs)) start.level <- min(gs)
+  
+  minimum.degree  <- start.level
+  
+  while (k.score <= minimum.degree & nrow(g) != 0) {
+    candidate.names <- level.down(g, level = minimum.degree)
+    candidates      <- which(V(graph)$name %in% candidate.names)
+    
+    k.score         <- k.score + steps
+    delete          <- which(rownames(g) %in% candidate.names)
+    g               <- g[-delete, -delete]
+    
+    if (nrow(g) == 0) break
+    gs              <- Matrix::rowSums(g)
+    
+    if (minimum.degree >= min(gs)) break
+    
+    minimum.degree  <- min(gs)
+    
+    k.vector[candidates] <- k.score
+    if (identical(verbose, TRUE)) cat("Minimum degree: ", minimum.degree, "Removed: ", length(candidate.names), "Remain: ", nrow(g), "\n")
+    
+  }
+  
+  k.vector[is.infinite(k.vector)] <- k.score 
+  
+  k.vector + start.level
+  
+}
+
+```
+
+Combining the different steps in the analysis into one:
+```{r}
+## steps in the betweenness decomp
+removed.dir_bet.dc     <- lapply(efficient_linkers, 
+                                 function(x) {
+                                   tmp <- lapply(x$kill_names, function(z) data.frame(Name = z)) 
+                                   names(tmp) <- 1:length(tmp)
+                                   tmp %>% bind_rows(., .id = "betweenness_step") %>% mutate(Month = unique(x$graph$time), betweenness_step = as.numeric(betweenness_step))
+                                 } ) %>% bind_rows()
+## coreness steps
+cores                  <- bind_rows(cores)
+
+
+total.decomposition <- left_join(removed.dir_bet.dc, cores, by = c("Name", "Month"))
+```
+
+## Linkers
+
+Step 1: finding the top-50 and top-500 linkers for each month. Given different rankings of firms (_not_black = all firms excluding those that are black listed because they are also a part of the depended variable (as business political fora), _minus_publ = all firms minus state owned, _koncern = firms ranked after the company group they belong to)  
+
+```{r}
+cvrlinkers                   <- pbapply::pblapply(df_yrmd, function(x) find_linkers(net = x, cuts = c(50, 500, 1000, 5000), ranks = c("pca1_rank_not_black", "pca1_rank_minus_publ", "pca1_rank_koncern")))
+
+cvrlinkers                   <- bind_rows(cvrlinkers)
+
+cvrlinkers$linker            <- ifelse(cvrlinkers$n.cvr50 > 1, "Top50 linker", ifelse(cvrlinkers$n.cvr500 > 1, "Top500 linker", ifelse(cvrlinkers$n.cvr1000 > 1, "Top1000 linker", ifelse(cvrlinkers$n.cvr5000 > 1, "Top5000 linker", ifelse(cvrlinkers$n.cvr > 1, "Linker rest", "Not linker")))))
+
+cvrlinkers$linker_minus_publ <- ifelse(cvrlinkers$n.cvr50_minus_publ > 1, "Top50 linker", ifelse(cvrlinkers$n.cvr500_minus_publ > 1, "Top500 linker", ifelse(cvrlinkers$n.cvr1000_minus_publ > 1, "Top1000 linker", ifelse(cvrlinkers$n.cvr5000_minus_publ > 1, "Top5000 linker", ifelse(cvrlinkers$n.cvr > 1, "Linker rest", "Not linker")))))
+
+cvrlinkers$linker_koncern    <- ifelse(cvrlinkers$n.cvr50_koncern > 1, "Top50 linker", ifelse(cvrlinkers$n.cvr500_koncern > 1, "Top500 linker", ifelse(cvrlinkers$n.cvr1000_koncern > 1, "Top1000 linker", ifelse(cvrlinkers$n.cvr5000_koncern > 1, "Top5000 linker", ifelse(cvrlinkers$n.cvr > 1, "Linker rest", "Not linker")))))
+
+
+cvrlinkers$year              <- format(as.Date(cvrlinkers$time), "%Y")
+```
+
+Here is the `find_linkers()` function sourced from the `functions/0_functions.R` file
+```{r}
+find_linkers <- function(net = df_yrmd, cuts = c(50, 500, 1000, 5000), ranks = c("rank")) {
+  
+  t <- data.frame(ind = c(net$X1, net$X2), 
+                  rbind(net %>% select(all_of(c("affiliation", "KS_HOG_CVRNR", ranks))), net %>% select(all_of(c("affiliation", "KS_HOG_CVRNR", ranks)))))
+  t$cvr_koncern <- t$KS_HOG_CVRNR
+  t$cvr_koncern[is.na(t$cvr_koncern)] <- t$affiliation[is.na(t$cvr_koncern)] 
+  t_ranks_linkers1 <- lapply(cuts, function(x){
+    
+    tmp <- t  %>% dplyr::filter(pca1_rank_not_black <= x) %>% dplyr::group_by(ind) %>% dplyr::summarise(n.cvr = length(unique(affiliation)))
+    colnames(tmp)[colnames(tmp) == "n.cvr"] <- paste0("n.cvr", x)
+    tmp 
+  })
+  
+  t_ranks_linkers2 <- lapply(cuts, function(x){
+    
+    tmp <- t  %>% dplyr::filter(pca1_rank_minus_publ <= x) %>% dplyr::group_by(ind) %>% dplyr::summarise(n.cvr = length(unique(affiliation)))
+    colnames(tmp)[colnames(tmp) == "n.cvr"] <- paste0("n.cvr", x, "_minus_publ")
+    tmp 
+  })
+  
+  t_ranks_linkers3 <- lapply(cuts, function(x){
+    
+    tmp <- t  %>% dplyr::filter(pca1_rank_koncern <= x) %>% dplyr::group_by(ind) %>% dplyr::summarise(n.cvr = length(unique(cvr_koncern)))
+    colnames(tmp)[colnames(tmp) == "n.cvr"] <- paste0("n.cvr", x, "_koncern")
+    tmp 
+  })
+  
+  t_linker <- t %>% dplyr::group_by(ind) %>% dplyr::summarise(n.cvr = length(unique(affiliation)), n.cvr_koncern = length(unique(na.omit(cvr_koncern))))
+  t1 <- Reduce(function(...) full_join(..., by = "ind"), t_ranks_linkers1) 
+  t2 <- Reduce(function(...) full_join(..., by = "ind"), t_ranks_linkers2)
+  t3 <- Reduce(function(...) full_join(..., by = "ind"), t_ranks_linkers3)
+  t  <- Reduce(function(...) full_join(..., by = "ind"), list(t1, t2, t3)) %>% full_join(.,t_linker, by= "ind")
+  t[is.na(t)]   <- 0
+  
+  t$time <- unique(net$time)
+  t
+}
+
+```
+
+
+Joining the results into one data frame
+```{r}
+cores_linkers <- left_join(cvrlinkers %>% dplyr::rename(dst_deltagernr = ind), total.decomposition %>% mutate(Name = as.numeric(Name)), by = c("dst_deltagernr" = "Name","time" = "Month"))
+
+cores_linkers$largest.component <- 0
+cores_linkers$largest.component[!is.na(cores_linkers$betweenness_step)] <- 1
+cores_linkers$betweenness_step[is.na(cores_linkers$betweenness_step)] <- 0
+cores_linkers$coreness[is.na(cores_linkers$coreness)] <- 0
+```
+
+
+We add director and board role data to the results
+```{r}
+load("data/delt.clean.Rda")
+roles_aggr    <- fread("data/role_data_yr_aggr.csv", integer64 = "numeric")
+person_data   <- fread("data/directordata/person_data.csv", integer64 = "numeric")
+
+cores_linkers <- left_join(cores_linkers,
+                           delt.clean %>% select(DST_DELTAGER_NR, PNR) %>% mutate(DST_DELTAGER_NR = as.numeric(DST_DELTAGER_NR)) %>% distinct(), by = c("dst_deltagernr" = "DST_DELTAGER_NR"))
+cores_linkers <- left_join(cores_linkers %>% mutate(dst_deltagernr = as.numeric(dst_deltagernr), time = as.character(time)), 
+                           roles_aggr %>% mutate(year_md = as.character(year_md), DST_deltagernr = as.numeric(as.character(DST_deltagernr))), by = c("dst_deltagernr" = "DST_deltagernr", "time" = "year_md"))
+cores_linkers <- cores_linkers %>% select(-year.y) %>% dplyr::rename(year = year.x) 
+cores_linkers <- left_join(cores_linkers %>% mutate(year = as.numeric(year)), person_data %>% mutate(DST_DELTAGER_NR = as.numeric(DST_DELTAGER_NR)) %>% select(DST_DELTAGER_NR, year, koen, born, age_cat, age, ie_type, edulevel_cat, permil_1_wage, permil_1_income, permil_1_wealth, parents_occ, trepart_exec, ever_fagf_man1, ever_arbg_man1, ever_never_tri, now_ran, now_elected, ever_ran, ever_elected, now_ran_local, now_elected_local, ever_ran_local, ever_elected_local, now_ran_fv, now_elected_fv, ever_ran_fv, ever_elected_fv, now_ran_ev, now_elected_ev, ever_ran_ev, ever_elected_ev, matches("(now|ever)_(ran|elected)_party"), Arbejdsgivere, DI, Corporatism, Stat, Commission), by = c("dst_deltagernr" = "DST_DELTAGER_NR", "year" = "year"))
+
+fwrite(cores_linkers, "data/cores_linkers2010_2015.csv")
+
+```
+
+
+# Director Rank - span of control
+Running `source("9_1_Director_rank.R", echo = F)` will produce a ranking of directors based on the resources they (co-)control
+
+```{r}
+#source("9_1_Director_rank.R", echo = F)
+```
+
+```{r}
+source("functions/0_functions.R")
+library(data.table)
+library(igraph)
+library(lubridate)
+library(dplyr)
+library(tidyverse)
+library(FactoMineR)
+library(factoextra)
+
+cores_linkers <- fread("data/cores_linkers2010_2015.csv")
+
+# Resources at firm level
+cores_linkers <- split(cores_linkers, f = cores_linkers$time)
+
+cores_linkers <- pbapply::pblapply(cores_linkers, function(x)
+{
+  pca.res <- x %>% select(ansatte, omsaetning, egenkapital) %>% PCA(., graph = F) %>% get_pca_ind()
+  
+  set.seed(12345)
+  x$randomoder <- sample(1:nrow(x))
+  x$span_of_control <- pca.res$coord[,1]
+  setorder(x, randomoder)
+  setorder(x, -span_of_control)
+  x$span_of_control_rank <- 1:nrow(x)
+  x
+}) %>% bind_rows
+
+# Resources at group level
+cores_linkers <- split(cores_linkers, f = cores_linkers$time)
+
+cores_linkers <- pbapply::pblapply(cores_linkers, function(x)
+{
+  pca.res <- x %>% select(ansatte_koncern, omsaetning_koncern, egenkapital_koncern) %>% PCA(., graph = F) %>% get_pca_ind()
+  
+  set.seed(12345)
+  x$randomoder <- sample(1:nrow(x))
+  x$span_of_control_group <- pca.res$coord[,1]
+  setorder(x, randomoder)
+  setorder(x, -span_of_control_group)
+  x$span_of_control_group_rank <- 1:nrow(x)
+  x
+}) %>% bind_rows
+
+cores_linkers <- cores_linkers %>% dplyr::mutate(all = 1, top500 = ifelse(n.cvr500 > 1, 1, 0), top500_private = ifelse(n.cvr500_minus_publ > 1, 1, 0), top50 = ifelse(n.cvr50 > 1, 1, 0), top50_private = ifelse(n.cvr50_minus_publ > 1, 1, 0), all_koncern = 1, top500_koncern = ifelse(n.cvr500_koncern > 1, 1, 0), top50_koncern = ifelse(n.cvr50_koncern > 1, 1, 0))
+
+cores_linkers <- cores_linkers %>% dplyr::group_by(time) %>% dplyr::mutate(in_core = ifelse(coreness == max(coreness, na.rm = T), 1, 0)) %>% dplyr::ungroup()
+cores_linkers$top500_private_mutual_ex  <- ifelse(cores_linkers$top50_private == 1, 0, cores_linkers$top500_private)
+
+cores_linkers$nb_boards <- cores_linkers$n.cvr
+cores_linkers$nb_boards_koncern <- cores_linkers$n.cvr_koncern
+
+cores_linkers <- cores_linkers %>% dplyr::group_by(time) %>% dplyr::mutate(coreness_std = ifelse(coreness!=0,(coreness- min(coreness, na.rm =T))/ (max(coreness, na.rm =T)- min(coreness, na.rm =T)), -1))
+
+cores_linkers <- cores_linkers %>% dplyr::group_by(time) %>% dplyr::mutate(betweenness_std = ifelse(betweenness_step!=0,(betweenness_step- min(betweenness_step[betweenness_step!=0], na.rm =T))/ (max(betweenness_step[betweenness_step!=0], na.rm =T)- min(betweenness_step[betweenness_step!=0], na.rm =T)), betweenness_step))
+
+fwrite(cores_linkers, "data/cores_linkers2010_2015.csv")
+
+```
+
+# Share of tripartite directors at increasing coreness levels
+Running `source("15_tripartite_share.R", echo = F)` will summarise the share of the different political actors and tripartite directors (union, business, state) at different coreness levels.
+
+```{r}
+library(data.table)
+library(tidyverse)
+
+cores_linkers <- fread("data/cores_linkers2010_2015.csv", integer64 = "numeric")
+
+c_coreness <- split(cores_linkers %>% filter(coreness!=0), f = cores_linkers %>% filter(coreness!=0) %>% pull(time)) 
+
+c_coreness <- pbapply::pblapply(c_coreness, function(x){
+  tmp <- unique(x$coreness) %>% sort
+  lapply(tmp, function(i) {
+    x %>% filter(coreness >= i) %>% dplyr::summarise(share_tre_any = sum(is_trepart_any, na.rm =T), 
+                                                     share_tre_union = sum(is_union, na.rm =T), 
+                                                     share_tre_business = sum(is_business, na.rm =T), 
+                                                     share_tre_pol = sum(is_politician, na.rm =T), 
+                                                     share_know_tre_any = sum(know_trepart_any, na.rm =T), 
+                                                     share_know_tre_union = sum(know_union, na.rm =T), 
+                                                     share_know_tre_business = sum(know_business, na.rm =T), 
+                                                     share_know_tre_politician = sum(know_politician, na.rm =T), 
+                                                     
+                                                     share_business_pol_any = sum(is_business_pol_any, na.rm =T), 
+                                                     share_business_pol_business_int = sum(is_business_pol_business_ass, na.rm =T),
+                                                     share_business_pol_gov = sum(is_business_pol_government, na.rm =T),
+                                                     share_know_business_pol_any = sum(know_business_pol_any, na.rm =T),
+                                                     share_know_business_pol_business_int = sum(know_business_pol_business_ass, na.rm =T),
+                                                     share_know_business_pol_gov = sum(know_business_pol_government, na.rm =T),
+                                                     total = length(unique(dst_deltagernr)), coreness_tresh = i)
+  }) %>% bind_rows()
+})
+
+coreness_decomp <- c_coreness %>% bind_rows(., .id = "month")
+
+coreness_decomp <- coreness_decomp %>% dplyr::group_by(month) %>% dplyr::mutate(coreness_std = (coreness_tresh- min(coreness_tresh))/ (max(coreness_tresh)- min(coreness_tresh)))
+
+coreness_decomp <- coreness_decomp %>% dplyr::mutate(across(contains("share"), ~ .x / total, .names = '{col}_pct')) 
+
+coreness_decomp_g <- coreness_decomp %>% dplyr::group_by(month) %>% dplyr::mutate(across(matches("share_.*_pct"), ~ .x / .x[coreness_std == 0], .names = '{col}_std'))
+
+coreness_decomp_g <- coreness_decomp_g %>% select(month, coreness_std, contains("_std")) %>% pivot_longer(cols =  matches("share_.*_std"), names_to = "type", values_to = "share") 
+
+
+save(cores_linkers, coreness_decomp, coreness_decomp_g, file = "data/data_objects.Rda")
+```
+
+
+# Robustness checks
+
+Running `source("A1_robustness_checks_treshold_1.R")` will reproduce the core analysis, but for different treshold levels in the local brokerage decomposition (betweenness/degree)
+
+```{r}
+library(tidyverse)
+source("functions/0_functions.R")
+library(data.table)
+library(igraph)
+library(lubridate)
+library(dplyr)
+
+load("data/yrmd_graphs.Rda")
+tresh <- seq(.5,1.2, .1)
+
+cores_tresh_test                  <- pbapply::pbsapply(tresh, function(i) {
+  graph_bin              <- lapply(df_yrmd, 
+                                   function(x) {
+                                     t <- x %>% select(X1, X2) %>% dplyr::distinct() %>% 
+                                       graph_from_data_frame(., directed = F) %>% 
+                                       set.edge.attribute("weight", value = 1)
+                                     t$time <- x$time
+                                     t
+                                   }
+  )
+  #2: Largest component
+  largest.comp           <- lapply(graph_bin, function(x) largest.component(x, cut.off = 0))
+  #3: the betweenness decomposition
+  efficient_linkers_tresh_test      <- lapply(largest.comp, 
+                                              function(x) efficiency.reduction(graph = x, 
+                                                                               locality = 2, efficiency.tresh = i))
+  #4: reach graph
+  g.reach_tresh_test                <- lapply(efficient_linkers_tresh_test, 
+                                              function(x) tryCatch(get.reach(x, 
+                                                                             max = 2, 
+                                                                             type = "connect"), 
+                                                                   error = function(e)  x$graph))
+  #5: k-shells
+  cores_tresh_test                  <- lapply(g.reach_tresh_test, 
+                                              function(x) {
+                                                if(length(V(x)) ==0){
+                                                  data.frame(Name = NA,
+                                                             Month = unique(x$time),
+                                                             coreness = NA, 
+                                                             efficiency.treshold = i,
+                                                             row.names = NULL, 
+                                                             stringsAsFactors = FALSE)
+                                                }else{
+                                                  tmp <- tryCatch(k.shell(x, start.level = 1, rnorm =F, steps = .5),
+                                                                  error = function(e) rep(0, length(V(x)$name)))
+                                                  if(!is.null(tmp)) names(tmp) <- V(x)$name
+                                                  data.frame(Name = names(tmp), 
+                                                             Month = unique(x$time),
+                                                             coreness = tmp, 
+                                                             efficiency.treshold = i,
+                                                             row.names = NULL, 
+                                                             stringsAsFactors = FALSE) %>% bind_rows()
+                                                }})
+  cores_tresh_test
+})
+
+cores_tresh_test_c <- bind_rows(cores_tresh_test)
+save(cores_tresh_test_c, file = "data/efficiency_treshold_test.Rda")
+
+```
+
+Running `source("A1_robustness_checks_rank_2.R")` will reproduce the core analysis, testing the robustness by deleting chunks of firms both randomly and by rank order:
+  
+```{r}
+library(tidyverse)
+source("functions/0_functions.R")
+library(data.table)
+library(igraph)
+library(lubridate)
+library(dplyr)
+
+#1 reduced networks
+load("data/yrmd_graphs.Rda")
+
+rank_reduced_graphs <- pbapply::pblapply(df_yrmd, function(x) {
+  full <- length(unique(x$affiliation))
+  k <- c(full, ceiling(full * .9), ceiling(full * .8), ceiling(full * .7),  ceiling(full * .6),  ceiling(full * .5),  ceiling(full * .4),  ceiling(full * .3),  ceiling(full * .2),  ceiling(full * .1))
+  
+  
+  rank  <-  x %>% arrange(pca1_rank_not_black) %>% distinct(affiliation, pca1_rank_not_black)
+  set.seed(12345)
+  rand_rand <- data.frame(cvrnr = x$affiliation) %>% distinct()
+  rand_rand <- data.frame(cvrnr = rand_rand, rand_rank = sample(seq(1, nrow(rand_rand), 1), nrow(rand_rand)))
+  rand_rand <- rand_rand %>% arrange(rand_rand$rand_rank)
+  
+  rank_reduced_graph    <- list()
+  random_reduced_graph  <- list()
+  i <- 1
+  for(i in 1:length(k)){
+    
+    del_rank                  <-  rank$affiliation[1:k[i]]
+    del_rand                  <-  rand_rand$cvrnr[1:k[i]]
+    
+    rank_reduced_graph[[i]]           <-  x %>% filter(affiliation %in% del_rank) %>%
+      select(X1, X2) %>% dplyr::distinct() %>% 
+      graph_from_data_frame(., directed = F) %>% 
+      set.edge.attribute("weight", value = 1)
+    rank_reduced_graph[[i]]$time     <- unique(x$time)
+    
+    random_reduced_graph[[i]]        <- x %>% filter(affiliation %in% del_rand) %>%
+      select(X1, X2) %>% dplyr::distinct() %>% 
+      graph_from_data_frame(., directed = F) %>% 
+      set.edge.attribute("weight", value = 1)
+    random_reduced_graph[[i]]$time   <- unique(x$time)
+  }
+  
+  out <- list()  
+  out$rank_reduced_graphs <- rank_reduced_graph
+  out$random_reduced_graphs <- random_reduced_graph
+  out
+})
+
+
+#2 largest component
+reduced_largest.comp           <- pbapply::pblapply(rank_reduced_graphs, 
+                                                    function(x) {
+                                                      out <- list()
+                                                      out$rank_reduced   <- lapply(x$rank_reduced_graphs, 
+                                                                                   function(x) largest.component(x, cut.off = 0))
+                                                      out$random_reduced <- lapply(x$random_reduced_graphs, 
+                                                                                   function(x) largest.component(x, cut.off = 0))
+                                                      out})
+
+
+#3: Betweenness decomposition
+reduced_efficient_linkers      <- pbapply::pblapply(reduced_largest.comp, 
+                                                    function(x) {
+                                                      out <- list() 
+                                                      out$reduced_efficiency_rank <-  lapply(x$rank_reduced, function(x) efficiency.reduction(graph = x, locality = 2, efficiency.tresh = 1))
+                                                      out$reduced_efficiency_random <-  lapply(x$random_reduced, function(x) efficiency.reduction(graph = x, locality = 2, efficiency.tresh = 1))
+                                                      out})
+
+#4: Reach graph
+reduced_g.reach                <- lapply(reduced_efficient_linkers, 
+                                         function(x) {
+                                           out <- list()
+                                           out$reduced_g.reach_rank <- lapply(x$reduced_efficiency_rank, function(x) tryCatch(get.reach(x, max = 2, type = "connect"), error = function(e)  x$graph))
+                                           out$reduced_g.reach_random <- lapply(x$reduced_efficiency_random, function(x) tryCatch(get.reach(x, max = 2, type = "connect"), error = function(e)  x$graph))
+                                           out})
+
+#5: K-shells
+reduced_cores                 <- pbapply::pblapply(reduced_g.reach, 
+                                                   function(x) {
+                                                     out <- list()
+                                                     t1 <- lapply(x$reduced_g.reach_rank, function(x) {
+                                                       if(length(V(x)) ==0){
+                                                         data.frame(Name = NA,
+                                                                    Month = unique(x$time),
+                                                                    coreness = NA, 
+                                                                    row.names = NULL, 
+                                                                    stringsAsFactors = FALSE)
+                                                       }else{
+                                                         tmp <- tryCatch(k.shell(x, start.level = 1, rnorm =F, steps = .5),
+                                                                         error = function(e) rep(0, length(V(x)$name)))
+                                                         if(!is.null(tmp)) names(tmp) <- V(x)$name
+                                                         data.frame(Name = names(tmp), 
+                                                                    Month = unique(x$time),
+                                                                    coreness = tmp, 
+                                                                    row.names = NULL, 
+                                                                    stringsAsFactors = FALSE) %>% bind_rows()
+                                                       }})
+                                                     out$reduced_cores_rank <- t1
+                                                     t2 <- lapply(x$reduced_g.reach_random, function(x) {
+                                                       if(length(V(x)) ==0){
+                                                         data.frame(Name = NA,
+                                                                    Month = unique(x$time),
+                                                                    coreness = NA, 
+                                                                    row.names = NULL, 
+                                                                    stringsAsFactors = FALSE)
+                                                       }else{
+                                                         tmp <- tryCatch(k.shell(x, start.level = 1, rnorm =F, steps = .5),
+                                                                         error = function(e) rep(0, length(V(x)$name)))
+                                                         if(!is.null(tmp)) names(tmp) <- V(x)$name
+                                                         data.frame(Name = names(tmp), 
+                                                                    Month = unique(x$time),
+                                                                    coreness = tmp, 
+                                                                    row.names = NULL, 
+                                                                    stringsAsFactors = FALSE) %>% bind_rows()
+                                                       }})
+                                                     out$reduced_cores_random <- t2
+                                                     out
+                                                   })
+reduced_cores_rank   <- lapply(reduced_cores, 
+                               function(x) {
+                                 tmp        <- x$reduced_cores_rank
+                                 tmp
+                               })
+reduced_cores_random <- lapply(reduced_cores, 
+                               function(x) {
+                                 tmp        <- x$reduced_cores_random
+                                 tmp
+                               })
+reduced_cores_rank <- lapply(reduced_cores_rank, 
+                             function(x) {
+                               names(x) <- 1:length(x)
+                               bind_rows(x, .id ="sample")
+                             })
+reduced_cores_random <- lapply(reduced_cores_random, 
+                               function(x) {
+                                 names(x) <- 1:length(x)
+                                 bind_rows(x, .id ="sample")
+                               })
+firm_rank_reduced_cores   <- reduced_cores_rank %>% bind_rows() %>% mutate(method = "ranked") 
+firm_random_reduced_cores   <- reduced_cores_random %>% bind_rows() %>% mutate(method = "random")
+
+reduced_cores <- bind_rows(firm_rank_reduced_cores, firm_random_reduced_cores)
+
+save(reduced_cores, file = "data/rank_reduced_cores.Rda")
+```
+
+Running `source("A1_robustness_checks_ltd_nuke_3.R")` reproduce the core analysis, testing robustness by removing firms from the top end in steps of 50 for #1 to #1000
+
+```{r}
+library(tidyverse)
+source("functions/0_functions.R")
+library(data.table)
+library(igraph)
+library(lubridate)
+library(dplyr)
+
+###REMOVING Ltd's
+load("data/yrmd_graphs.Rda")
+
+
+
+top500_rank_reduced_graphs <- pbapply::pblapply(df_yrmd, function(x) {
+  full <- length(unique(x$affiliation))
+  k <- seq(0,1000, 50)
+  
+  rank  <-  x %>% arrange(pca1_rank_not_black) %>% distinct(affiliation, pca1_rank_not_black)
+  set.seed(12345)
+  
+  lapply(k, function(i) {
+    
+    if(i == 0) {
+      tmp  <- x %>% select(X1, X2) %>% dplyr::distinct() %>% graph_from_data_frame(., directed = F) %>% 
+        set.edge.attribute("weight", value = 1)
+      tmp$time     <- unique(x$time)
+    }else{
+      del_rank                  <-  rank$affiliation[1:i]
+      tmp                       <-  x %>% filter(!affiliation %in% del_rank)
+      
+      tmp  <- tmp %>% select(X1, X2) %>% dplyr::distinct() %>% graph_from_data_frame(., directed = F) %>% 
+        set.edge.attribute("weight", value = 1)
+      tmp$time     <- unique(x$time)
+    }
+    tmp})
+})
+#2 largest component
+top500_reduced_largest.comp           <-pbapply::pblapply(top500_rank_reduced_graphs, 
+                                                          function(x) {
+                                                            lapply(x, 
+                                                                   function(x) largest.component(x, cut.off = 0))})
+
+
+#3: Betweenness decomposition
+top500_reduced_efficient_linkers      <- pbapply::pblapply(top500_reduced_largest.comp, 
+                                                           function(x) {
+                                                             lapply(x, function(x) efficiency.reduction(graph = x, locality = 2, efficiency.tresh = 1))
+                                                           })
+
+#4: Reach graph
+top500_reduced_g.reach                <- lapply(top500_reduced_efficient_linkers, 
+                                                function(x) {
+                                                  lapply(x, function(x) tryCatch(get.reach(x, max = 2, type = "connect"), error = function(e)  x$graph))
+                                                }) 
+
+#5: K-shells
+top500_reduced_cores                   <- pbapply::pblapply(top500_reduced_g.reach, function(x) {
+  lapply(x, function(x) {
+    if(length(V(x)) ==0){
+      data.frame(Name = NA,
+                 Month = unique(x$time),
+                 coreness = NA, 
+                 row.names = NULL, 
+                 stringsAsFactors = FALSE)
+    }else{
+      tmp <- tryCatch(k.shell(x, start.level = 1, rnorm =F, steps = .5),
+                      error = function(e) rep(0, length(V(x)$name)))
+      if(!is.null(tmp)) names(tmp) <- V(x)$name
+      data.frame(Name = names(tmp), 
+                 Month = unique(x$time),
+                 coreness = tmp, 
+                 row.names = NULL, 
+                 stringsAsFactors = FALSE) %>% bind_rows()
+    }})
+})
+
+top500_reduced_cores_rank <- lapply(top500_reduced_cores, 
+                                    function(x) {
+                                      names(x) <- 1:length(x)
+                                      bind_rows(x, .id ="sample")
+                                    })
+
+top500_reduced_cores     <- top500_reduced_cores_rank %>% bind_rows()
+
+save(top500_reduced_cores, file = "data/top_500_rank_reduced_cores.Rda")
+```
+
+
+# Regression models, Table 2 & 3, Figures 6 & 7
+
+*Stata* code to run the regression models
+```{bash}
+***DATA PREPARATION AND RECODING STEPS
+
+*first prepare .dta file on commision members for later merge:
+  import delimited "E:\workdata\706264\Dynacore\Replication\data\gov_bus_com.csv", clear 
+save "E:\workdata\706264\Dynacore\Replication\stata\gov_bus_com.dta", replace 
+
+*read in main data for modeling directors govt committee attainment
+import delimited "E:\workdata\706264\Dynacore\Replication\data/model_data.csv", clear
+cd E:\workdata\706264\Dynacore\E:\workdata\706264\Dynacore\Replication\stata/
+  
+  *Prepare variables 
+
+*individual covariates
+rename efficient_linker some_coreness
+gen coreness_max = 0
+replace coreness_max = 1 if coreness_std==1
+encode trepart, gen(tripartite)
+encode koen, gen(gender)
+encode ie, gen(migrant)
+encode age_cat, gen(age)
+encode education, gen(edulvl)
+encode parent, gen(parent_occ)
+encode time, gen(month)
+rename largestcomp largest_comp
+gen ln_n_boards = ln(ncvr)
+
+*cvr rankbased measures 
+encode span_of_control_rank_cut, gen(cvr_span)
+encode highest_sector_minus, gen(cvr_maxrank_industry)
+encode highest_firm_age_minus, gen(cvr_maxrank_firm_age)
+encode executive_fct, gen(cvr_exe_role_rank)
+encode board_mem_fct, gen(cvr_ord_board_role_rank)
+encode chair_fct, gen(cvr_chair_role_rank)
+rename highest_rank_cut_minus tmp2
+encode tmp2, gen(cvr_highest_rank_cut)
+gen cvr_has_top50 = 0
+replace cvr_has_top50 = 1 if ncvr50 >0
+gen cvr_has_top500 = 0
+replace cvr_has_top500 = 1 if ncvr500 >0
+gen is_executive = 0
+replace is_executive = 1 if cvr_exe_role_rank != 5
+gen is_chair = 0
+replace is_chair = 1 if cvr_chair_role_rank != 5
+drop tmp*
+  
+  *koncern rankbased measures
+encode span_of_control_rank_cut_koncern, gen(koncern_span)
+encode highest_sector_koncern, gen(koncern_maxrank_industry)
+encode highest_firm_age_koncern, gen(koncern_maxrank_firm_age)
+encode executive_fct_koncern, gen(koncern_exe_role_rank)
+encode board_mem_fct_koncern, gen(koncern_ord_board_role_rank)
+encode chair_fct_koncern, gen(koncern_chair_role_rank)
+rename highest_rank_cut_koncern tmp2
+encode tmp2, gen(koncern_highest_rank_cut)
+gen koncern_has_top50 = 0
+replace koncern_has_top50 = 1 if ncvr50_koncern >0
+gen koncern_has_top500 = 0
+replace koncern_has_top500 = 1 if ncvr500_koncern >0
+rename top50_linker cvr_top50_linker
+rename top500_linker cvr_top500_linker
+rename top50_linker koncern_top50_linker
+rename top500_linker koncern_top500_linker
+rename virkform_a_s_minus cvr_virkform_a_s
+rename virkform_a_s_koncern koncern_virkform_a_s
+gen prev_union = 0
+replace prev_union = 1 if ever_union == "Previous Labor union"
+gen prev_buss = 0
+replace prev_buss = 1 if ever_business == "Previous Business interest organisation"
+gen prev_pol = 0
+replace prev_pol = 1 if ever_politician == "Previously Elected politician"
+gen origin_occ = 1
+replace origin_occ = 2 if parent_occ == 3
+replace origin_occ = 2 if parent_occ == 4
+replace origin_occ = 3 if parent_occ == 1
+replace origin_occ = 4 if parent_occ == 2
+replace origin_occ = 5 if parent_occ == 5
+label define 		origin_occ 1 "Other wage earners" 2 "Managers and Professional" 3"Employers" 4 "Small independent business owner"  5 "Unknown"  
+label values 		origin_occ origin_occ
+gen tmp = 1
+replace tmp = 2 if cvr_maxrank_firm_age == 3
+replace tmp = 3 if cvr_maxrank_firm_age == 1
+replace tmp = 4 if cvr_maxrank_firm_age == 2
+replace tmp = 5 if cvr_maxrank_firm_age == 5
+drop cvr_maxrank_firm_age
+rename tmp cvr_maxrank_age
+label define 		cvr_maxrank_age 1 "<=5 years" 2 "6-10 year" 3 "11-25" 4 "26-50"  5 ">50"  
+label values 		cvr_maxrank_age cvr_maxrank_age
+drop highest_isheadquater
+rename highest_isheadquater_min highest_ishead
+drop highest_issubsidiary
+rename highest_issubsidiary_min highest_issub
+rename cvr_ord_board_role_rank cvr_ord_role_rank
+rename prev_un prev_lab
+gen cur_bus=0
+replace cur_bus = 1 if trip == 1
+gen cur_pol=0
+replace cur_pol = 1 if trip == 2
+gen cur_lab=0
+replace cur_lab = 1 if trip == 3
+gen n_boards =round(exp(ln_n_boards))
+gen n_boards2 = n_boards
+replace n_boards2 = 40 if n_boards2 > 40
+gen master = 0
+replace master = 1 if edulvl==3
+gen college = 0
+replace college = 1 if edulvl==2
+replace college = 1 if edulvl==3
+rename cur_lab cur_union
+*save this file intermittently
+save "E:\workdata\706264\Dynacore\Replication\stata\model_data_Sep25_new", replace
+
+
+
+***READ IN DATA 
+use "E:\workdata\706264\Dynacore\Replication\stata\model_data_Sep25_new", clear
+*****GOVCOM MODELS***
+  gen t50_exe = 0
+replace t50_exe = 1 if cvr_exe_role_rank == 1
+gen t500_exe = 0
+replace t500_exe = 1 if cvr_exe_role_rank == 3
+gen t50_chair = 0
+replace t50_chair = 1 if cvr_chair_role_rank == 1
+gen t500_chair = 0
+replace t500_chair = 1 if cvr_chair_role_rank == 3
+gen t50_ord = 0
+replace t50_ord = 1 if cvr_ord_role_rank == 2
+gen t500_ord = 0
+replace t500_ord = 1 if cvr_ord_role_rank == 4
+
+***merging in the year-specific govcom and buscom variables
+merge m:m pnr using "E:\workdata\706264\Dynacore\Replication\stata\gov_bus_com.dta"
+
+*recoding government committee memberships into the panel structure
+gen govcom_new = 0
+replace govcom_new = 1 if gov_com13 == 1 & month < 37
+replace govcom_new = 1 if gov_com16 == 1 & month > 36
+gen buscom_new = 0
+replace buscom_new = 1 if bus_com13 == 1 & month < 37
+replace buscom_new = 1 if bus_com16 == 1 & month > 36
+gen elite_comp = 0
+replace elite_comp = 1 if largest_comp==1
+replace elite_comp = 2 if some_coreness==1
+replace elite_comp = 3 if coreness_max==1
+gen elite_comp2 = 0
+replace elite_comp2 = 1 if elite_comp == 1
+replace elite_comp2 = 2 if elite_comp == 2
+gen large_koncern = 0
+replace large_koncern = 1 if koncern_highest_rank_cut == 4
+gen network_core = 0
+replace network_core = 1 if elite_comp == 3
+
+
+
+/* GENERATE FIGURE 7
+***create table of companies in the core:
+  import delimited "E:\workdata\706264\Dynacore\stata\position_data_feb2025.csv", asfloat stringcols(1) clear
+
+*generate month variable:
+  encode time, gen(month)
+gen govcom_new = 0
+replace govcom_new = 1 if gov_com13 == 1 & month < 37
+replace govcom_new = 1 if gov_com16 == 1 & month > 36
+gen buscom_new = 0
+replace buscom_new = 1 if bus_com13 == 1 & month < 37
+replace buscom_new = 1 if bus_com16 == 1 & month > 36
+gen firm_class = .
+replace firm_class = 1 if inrange(pca1_rank_not_black,1,50)
+replace firm_class = 3 if inrange(pca1_rank_not_black,51,500)
+replace firm_class = 5 if pca1_rank_not_black > 500
+replace firm_class = 2 if firm_class == 5 & inrange(pca1_rank_koncern,1,50)
+replace firm_class = 4 if firm_class == 5 & inrange(pca1_rank_koncern,51,500)
+lab define firm_class 1 "V. large" 2 "Small subs., v. large " 3 "Large" 4 "Small subs., large" 5 "Small or small subs."  
+lab val firm_class firm_class
+label var firm_class "Company type"
+gen executive = 0
+replace executive = 1 if exec == "TRUE"
+drop exec 
+rename executive exec
+gen core_govcom = 0
+replace core_govcom = 1 if govcom_new == 1 & govcom_new == 1
+gen exe_core_govcom = 0
+replace exe_core_govcom = 1 if govcom_new == 1 & govcom_new == 1 & exec == 1
+gen x = 1
+egen n_dir_tot = total(x)
+egen n_dir_core = total(in_core)
+egen n_dir_govcom = total(govcom_new)
+egen n_dir_core_govcom = total(core_govcom)
+bysort sector_koncern firm_class: egen n_dir_ind_firm_tot = total(x)
+bysort sector_koncern firm_class: egen n_dir_ind_firm_core = total(in_core)
+bysort sector_koncern firm_class: egen n_dir_ind_firm_govcom = total(govcom_new)
+bysort sector_koncern firm_class: egen n_dir_ind_firm_core_govcom = total(core_govcom)
+bysort sector_koncern firm_class: egen n_dir_ind_firm_exe_core_govcom = total(exe_core_govcom)
+bysort sector_koncern : egen n_dir_ind_tot = total(x)
+bysort sector_koncern : egen n_dir_ind_core = total(in_core)
+bysort sector_koncern : egen n_dir_ind_govcom = total(govcom_new)
+bysort sector_koncern : egen n_dir_ind_core_govcom = total(core_govcom)
+bysort sector_koncern : egen n_dir_ind_exe_core_govcom = total(exe_core_govcom)
+bysort  firm_class: egen n_dir_firm_tot = total(x)
+bysort  firm_class: egen n_dir_firm_core = total(in_core)
+bysort  firm_class: egen n_dir_firm_govcom = total(govcom_new)
+bysort  firm_class: egen n_dir_firm_core_govcom = total(core_govcom)
+bysort  firm_class: egen n_dir_firm_exe_core_govcom = total(exe_core_govcom)
+keep sector_koncern firm_class n_dir*
+  duplicates drop 
+save "E:\workdata\706264\Dynacore\stata\tabcomp.dta", replace
+*/
+  
+  
+  
+  *Model 1
+logit govcom_new i.elite_comp i.month, robust
+est store model1
+eststo margin: margins, dydx(i.elite_comp) post
+est store margin1
+outreg2 [model1] using new_govcom_models_sep25.csv, word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month) replace
+outreg2 [margin1] using new_govcom_margins_sep25.csv, ci alpha(0.001,0.01,0.05)  dec(3) replace 
+estimates clear
+
+*Model 2
+logit govcom_new i.elite_comp i.n_boards2 i.month, robust
+est store model2
+eststo margin: margins, dydx(i.elite_comp) post
+est store margin2
+outreg2 [model2] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month i.n_boards2) append
+outreg2 [margin2] using new_govcom_margins_sep25.csv, ci alpha(0.001,0.01,0.05) dec(3) append 
+
+
+*Model 3
+logit govcom_new i.cvr_top50_linker i.cvr_top500_linker i.month, robust
+est store model3
+eststo margin: margins, dydx(i.cvr_top50_linker i.cvr_top500_linker) post
+est store margin3
+outreg2 [model3] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month) append
+outreg2 [margin3] using new_govcom_margins_sep25.csv, ci alpha(0.001,0.01,0.05)   dec(3) append
+estimates clear
+
+*Model 4
+logit govcom_new i.elite_comp i.cvr_top50_linker i.cvr_top500_linker i.month, robust
+est store model4
+eststo margin: margins, dydx(i.elite_comp i.cvr_top50_linker i.cvr_top500_linker) post
+est store margin4
+outreg2 [model4] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month) append
+outreg2 [margin4] using new_govcom_margins_sep25.csv, ci alpha(0.001,0.01,0.05)   dec(3) append
+estimates clear
+
+
+*Model 5
+logit govcom_new i.cvr_highest_rank_cut i.month, robust
+est store model5
+eststo margin: margins, dydx(i.cvr_highest_rank_cut ) post
+est store margin5
+outreg2 [model5] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month) append
+outreg2 [margin5] using new_govcom_margins_sep25.csv, ci alpha(0.001,0.01,0.05)   dec(3) append
+estimates clear
+
+*Model 6
+logit govcom_new i.cvr_highest_rank_cut i.koncern_highest_rank_cut i.month, robust
+est store model6
+eststo margin: margins, dydx(i.cvr_highest_rank_cut i.koncern_highest_rank_cut) post
+est store margin6
+outreg2 [model6] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month) append
+outreg2 [margin6] using new_govcom_margins_sep25.csv, ci alpha(0.001,0.01,0.05)   dec(3) append
+estimates clear
+
+*Model 7
+logit govcom_new i.cvr_top50_linker i.cvr_top500_linker i.cvr_highest_rank_cut i.t50_exe i.t50_chair i.t500_exe i.t500_chair i.month, robust
+est store model7
+eststo margin: margins, dydx(i.cvr_highest_rank_cut i.cvr_top50_linker i.cvr_top500_linker i.t50_exe i.t50_chair i.t500_exe i.t500_chair) post
+est store margin7
+outreg2 [model7] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month) append
+outreg2 [margin7] using new_govcom_margins_sep25.csv, ci alpha(0.001,0.01,0.05)   dec(3) append
+estimates clear
+
+*Model 8 
+logit govcom_new i.elite_comp i.cvr_highest_rank_cut i.month, robust
+est store model8
+eststo margin: margins, dydx(i.elite_comp i.cvr_highest_rank_cut) post
+est store margin8
+outreg2 [model8] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month) append
+outreg2 [margin8] using new_govcom_margins_sep25.csv, ci alpha(0.001,0.01,0.05)   dec(3) append
+estimates clear
+
+*Model 9
+logit govcom_new i.elite_comp i.cvr_top50_linker i.cvr_top500_linker i.cvr_highest_rank_cut i.t50_exe i.t50_chair i.t500_exe i.t500_chair i.month, robust
+est store model9
+eststo margin: margins, dydx(i.elite_comp i.cvr_top50_linker i.cvr_top500_linker i.cvr_highest_rank_cut i.t50_exe i.t50_chair i.t500_exe i.t500_chair) post
+est store margin9
+outreg2 [model9] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month i.n_boards2) append
+outreg2 [margin9] using new_govcom_margins_sep25.csv, ci alpha(0.001,0.01,0.05)   dec(3) append
+estimates clear
+
+*Model 10
+logit govcom_new i.elite_comp i.cvr_top50_linker i.cvr_top500_linker i.cvr_highest_rank_cut i.t50_exe i.t50_chair i.t500_exe i.t500_chair i.n_boards2 i.month, robust
+est store model10
+eststo margin: margins, dydx(i.elite_comp i.cvr_top50_linker i.cvr_top500_linker i.cvr_highest_rank_cut i.t50_exe i.t50_chair i.t500_exe i.t500_chair) post
+est store margin10
+outreg2 [model10] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month i.n_boards2) append
+outreg2 [margin10] using new_govcom_margins_sep25.csv, ci alpha(0.001,0.01,0.05)   dec(3) append
+estimates clear
+
+*Model 11
+logit govcom_new i.elite_comp i.cvr_highest_rank_cut i.t50_exe i.t50_chair i.t500_exe i.t500_chair cvr_virkform_a_s highest_ishead highest_issub i.cvr_maxrank_age ib14.cvr_maxrank_industry i.n_boards2 i.month, robust
+est store model11
+eststo margin: margins, dydx(i.elite_comp i.cvr_highest_rank_cut i.t50_exe i.t50_chair i.t500_exe i.t500_chair) post
+est store margin11
+outreg2 [model11] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month i.n_boards2) append
+outreg2 [margin11] using new_govcom_margins_sep25.csv, ci alpha(0.001,0.01,0.05)   dec(3) append
+estimates clear
+
+*Model 12
+logit govcom_new i.elite_comp i.cvr_highest_rank_cut i.t50_exe i.t50_chair i.t500_exe i.t500_chair ib2.gender ib3.migrant ib5.age master i.origin_occ permil_1_income permil_1_wealth i.n_boards2 i.month, robust
+est store model12
+eststo margin: margins, dydx(i.elite_comp i.cvr_highest_rank_cut   i.t50_exe i.t50_chair i.t500_exe i.t500_chair) post
+est store margin12
+outreg2 [model12] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month i.n_boards2) append
+outreg2 [margin12] using new_govcom_margins_sep25.csv, ci alpha(0.001,0.01,0.05)   dec(3) append
+estimates clear
+
+*Model 13
+logit govcom_new i.elite_comp i.cvr_highest_rank_cut i.t50_exe i.t50_chair i.t500_exe i.t500_chair cvr_virkform_a_s highest_ishead highest_issub i.cvr_maxrank_age ib14.cvr_maxrank_industry i.n_boards2 ib2.gender ib3.migrant ib5.age master i.origin_occ permil_1_income permil_1_wealth i.n_boards2 i.month, robust
+est store model13
+eststo margin: margins, dydx(i.elite_comp i.cvr_highest_rank_cut i.t50_exe i.t50_chair i.t500_exe i.t500_chair) post
+est store margin13
+outreg2 [model13] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month i.n_boards2) append
+outreg2 [margin13] using new_govcom_margins_sep25.csv, ci alpha(0.001,0.01,0.05)   dec(3) append
+estimates clear
+
+*Model 14
+logit govcom_new i.elite_comp i.cvr_highest_rank_cut i.t50_exe i.t50_chair i.t500_exe i.t500_chair i.buscom_new i.n_boards2 i.month, robust
+est store model14
+eststo margin: margins, dydx(i.elite_comp i.cvr_highest_rank_cut   i.t50_exe i.t50_chair i.t500_exe i.t500_chair i.buscom_new) post
+est store margin14
+outreg2 [model14] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month i.n_boards2) append
+outreg2 [margin14] using new_govcom_margins_sep25.csv, ci alpha(0.001,0.01,0.05)   dec(3) append
+estimates clear
+
+*Model 15
+logit govcom_new i.elite_comp i.cvr_highest_rank_cut i.t50_exe i.t50_chair i.t500_exe i.t500_chair i.cur_bus i.prev_bus i.n_boards2 i.month, robust
+est store model15
+eststo margin: margins, dydx(i.elite_comp i.cvr_highest_rank_cut   i.t50_exe i.t50_chair i.t500_exe i.t500_chair i.cur_bus i.prev_bus) post
+est store margin15
+outreg2 [model15] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month i.n_boards2) append
+outreg2 [margin15] using new_govcom_margins_sep25.csv, ci alpha(0.001,0.01,0.05)   dec(3) append
+estimates clear
+
+*Model 16
+logit govcom_new i.elite_comp i.cvr_highest_rank_cut   i.t50_exe i.t50_chair i.t500_exe i.t500_chair i.cur_union i.prev_lab i.n_boards2 i.month, robust
+est store model16
+eststo margin: margins, dydx(i.elite_comp i.cvr_highest_rank_cut   i.t50_exe i.t50_chair i.t500_exe i.t500_chair i.cur_union i.prev_lab) post
+est store margin16
+outreg2 [model16] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month i.n_boards2) append
+outreg2 [margin16] using new_govcom_margins_sep25.csv, ci alpha(0.001,0.01,0.05)   dec(3) append
+estimates clear
+
+*Model 17
+logit govcom_new i.elite_comp i.cvr_highest_rank_cut   i.t50_exe i.t50_chair i.t500_exe i.t500_chair i.cur_pol i.prev_pol i.n_boards2 i.month, robust
+est store model17
+eststo margin: margins, dydx(i.elite_comp i.cvr_highest_rank_cut   i.t50_exe i.t50_chair i.t500_exe i.t500_chair i.cur_pol i.prev_pol) post
+est store margin17
+outreg2 [model17] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month i.n_boards2) append
+outreg2 [margin17] using new_govcom_margins_sep25.csv, ci alpha(0.001,0.01,0.05)  dec(3) append
+estimates clear
+
+
+*Model 18
+logit govcom_new i.elite_comp i.cvr_highest_rank_cut i.t50_exe i.t50_chair i.t500_exe i.t500_chair i.buscom_new i.cur_bus i.prev_bus i.cur_union i.prev_lab i.cur_pol i.prev_pol i.n_boards2 i.month, robust
+est store model18
+eststo margin: margins, dydx(i.elite_comp i.cvr_highest_rank_cut   i.t50_exe i.t50_chair i.t500_exe i.t500_chair i.buscom_new i.cur_bus i.prev_bus i.cur_union i.prev_lab i.cur_pol i.prev_pol) post
+est store margin18
+outreg2 [model18] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month i.n_boards2) append
+outreg2 [margin18] using new_govcom_margins_sep25.csv, ci alpha(0.001,0.01,0.05)   dec(3) append
+estimates clear
+
+*Model 19
+logit govcom_new i.elite_comp i.cvr_highest_rank_cut   i.t50_exe i.t50_chair i.t500_exe i.t500_chair i.buscom_new i.cur_bus i.prev_bus i.cur_union i.prev_lab i.cur_pol i.prev_pol cvr_virkform_a_s highest_ishead highest_issub i.cvr_maxrank_age ib14.cvr_maxrank_industry ib2.gender ib3.migrant ib5.age master i.origin_occ permil_1_income permil_1_wealth i.n_boards2 i.month, robust
+est store model19
+eststo margin: margins, dydx(i.elite_comp i.cvr_highest_rank_cut   i.t50_exe i.t50_chair i.t500_exe i.t500_chair i.buscom_new i.cur_bus i.prev_bus i.cur_union i.prev_lab i.cur_pol i.prev_pol) post
+est store margin19
+outreg2 [model19] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month i.n_boards2) append
+outreg2 [margin19] using new_govcom_margins_sep25.csv, ci alpha(0.001,0.01,0.05)   dec(3) append
+estimates clear
+
+
+****INTERACTIONS*****
+  **The following models produce estimate for the interaction between firm/corporate group rank and the continuous coreness measure. The predicted margins table (saved in "govcom_rank_interaction_sep25.csv") can be used to reproduce Figure 6 in the article
+
+**GOVCOM**
+  *with firm and director and political controls
+logit govcom_new c.coreness_std##i.cvr_highest_rank_cut i.elite_comp2 cvr_virkform_a_s highest_ishead highest_issub i.cvr_maxrank_age ib14.cvr_maxrank_industry ib2.gender ib3.migrant ib5.age master i.origin_occ permil_1_income permil_1_wealth i.prev_bus i.cur_bus i.buscom_new i.prev_lab i.cur_union i.prev_pol i.cur_pol i.month, robust
+est store model_firmrank
+eststo margin: margins, at(coreness_std=(0 (.25)1) cvr_highest_rank_cut=(1 2 3 4)) post
+est store margin_firmrank
+outreg2 [model_firmrank] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month) append
+outreg2 [margin_firmrank] using govcom_rank_interaction_sep25.csv, ci alpha(0.001,0.01,0.05) dec(3) replace
+estimates clear
+
+*simple model with coreness continuous by role-rank
+logit govcom_new c.coreness_std##i.koncern_highest_rank_cut i.elite_comp2 cvr_virkform_a_s highest_ishead highest_issub i.cvr_maxrank_age ib14.cvr_maxrank_industry ib2.gender ib3.migrant ib5.age master i.origin_occ permil_1_income permil_1_wealth i.prev_bus i.cur_bus i.buscom_new i.prev_lab i.cur_union i.prev_pol i.cur_po  i.month, robust
+est store model_koncrank
+eststo margin: margins, at(coreness_std=(0 (.25)1) koncern_highest_rank_cut=(1 2 3 4)) post
+est store margin_koncrank
+outreg2 [model_koncrank] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month) append
+outreg2 [margin_koncrank] using govcom_rank_interaction_sep25.csv, ci alpha(0.001,0.01,0.05) dec(3) append
+estimates clear
+
+**obtaining margins for konc-rank interaction for just small firms
+codebook cvr_highest_rank_cut
+drop smallfirm
+gen smallfirm = .
+replace smallfirm = 0 if inrange(cvr_highest_rank_cut, 2, 4)
+replace smallfirm = 1 if cvr_highest_rank_cut == 1
+logit govcom_new c.coreness_std##i.koncern_highest_rank_cut##i.smallfirm i.elite_comp2 cvr_virkform_a_s highest_ishead highest_issub i.cvr_maxrank_age ib14.cvr_maxrank_industry ib2.gender ib3.migrant ib5.age master i.origin_occ permil_1_income permil_1_wealth i.prev_bus i.cur_bus i.buscom_new i.prev_lab i.cur_union i.prev_pol i.cur_pol i.month, robust
+est store model_koncrank_smallfirm
+eststo margin: margins, at(coreness_std=(0 (.25)1) koncern_highest_rank_cut=(1 2 3 4) smallfirm=(1)) post
+est store margin_koncrank_smallfirm
+outreg2 [model_koncrank_smallfirm] using new_govcom_models_sep25.csv,  word label ci alpha(0.001,0.01,0.05) e(r2_p) dec(2)  drop(i.month) append
+outreg2 [margin_koncrank_smallfirm] using govcom_rank_interaction_sep25.csv, ci alpha(0.001,0.01,0.05) dec(3) append
+
+estimates clear
+
+
+****END*****
+  
+```
+
+
+
+
+
+
+
+
+# Figures and tables
+
+```{r}
+
+library(grid)
+library(egg)
+library(ggpp)
+library(grid)
+library(gridExtra)
+library(directlabels)
+library(ggraph)
+library(tidygraph)
+library(directlabels)
+library(data.table)
+library(igraph)
+library(tidyverse)
+library(dplyr)
+library(flextable)
+library(qs)
+source("functions/0_functions.R")
+load("data/yrmd_graphs.Rda")
+load("data/results_mar2025.Rda")
+load("data/data_objects.Rda")
+firm_data        <- fread("data/firmdata/firm_data_withPCArank.csv", integer64 = "numeric")
+role_data_yr_md  <- fread("data/role_data_yr_md.csv", integer64 = "numeric")
+
+# Default Theme
+tt <- theme(axis.text.x =  element_text(family = "serif", size = 12), 
+            axis.text.y =  element_text(family = "serif", size = 12), 
+            axis.title.x = element_text(family = "serif"), 
+            axis.title.y = element_text(family = "serif", size = 12, face = "bold"), 
+            strip.text.x = element_text(family = "serif", size = 12), 
+            plot.title = element_text(family = "serif", size = 14, face = "bold"))
+
+
+sc        <- list()
+sc$theme_classic      <- theme_classic(base_family = "serif") + theme(legend.background = element_blank(), legend.key = element_blank(), 
+                                                                      panel.background = element_blank(), panel.border = element_blank(), 
+                                                                      strip.background = element_blank(), plot.background = element_blank(), 
+                                                                      panel.grid = element_blank(), strip.text = element_text(size = 14))
+
+```
+
+
+## Fig 1
+
+```{r}
+month_names <- sapply(graph_bin, function(x) unique(x$time))
+full_component_yrmd          <- lapply(graph_bin,
+                                       function(x) components(x)$membership)
+names(full_component_yrmd)   <- month_names
+full_degree_yrmd             <- lapply(graph_bin, 
+                                       function(x) {
+                                         data.frame(degree = c(degree(x)), Month = unique(x$time))
+                                       })
+largest_c_degree_yrmd             <- lapply(largest.comp, 
+                                            function(x) {
+                                              data.frame(degree = c(degree(x)), Month = unique(x$time))
+                                            })
+efficientlinkers_degree_yrmd <- lapply(efficient_linkers, 
+                                       function(x) {
+                                         data.frame(degree = c(degree(x$graph)), Month = unique(x$graph$time))
+                                       })
+names(efficientlinkers_degree_yrmd) <- month_names
+cores_degree_yrmd            <- Map(x = efficient_linkers, y = cores,
+                                    function(x,y) {
+                                      n <- x$graph
+                                      n <- n - which(!V(n)$name %in% (y %>% filter(coreness == max(coreness)) %>% pull(Name)))
+                                      data.frame(degree =c(degree(n)), Month = unique(y$Month))
+                                    })
+names(cores_degree_yrmd)     <- month_names
+
+
+bet_decomp <- cores_linkers %>% filter(largest.component == 1)
+bet_decomp <- bet_decomp %>% select(dst_deltagernr, time, betweenness_step, betweenness_std) %>% group_by(time) %>% dplyr::mutate(total = n()) %>% group_by(time, betweenness_std, total) %>% dplyr::summarise(n = n()) %>% arrange(time, -betweenness_std)
+
+bet_decomp <- bet_decomp %>% group_by(time) %>% dplyr::mutate(n_cum = cumsum(n)) %>% dplyr::mutate(total_sh = n_cum / total)
+
+figure1_b <- ggplot(bet_decomp %>% filter(betweenness_std>0)) + geom_point(aes(x = betweenness_std, y = total_sh), color = "black", alpha = 0.15, size = .5) + xlab("Efficiency") + geom_smooth(data= bet_decomp %>% filter(betweenness_std>0), aes(x= betweenness_std, y = total_sh), method = "lm", formula = y ~ exp(-20*x), color = "black")+ ylab("") +  guides(color = "none", linetype = "none") + scale_y_continuous(name = "fraction of largest component", breaks = seq(0,1, by = .050), limits = c(0,.25), labels = scales::percent_format(1)) + tt + sc 
+
+
+fig1  <- figure1_b + theme(plot.margin = margin(t=1, unit ="cm"))
+
+
+png(file = "output/figure files/fig1.png", res = 300, width = 4, height = 4, units = 'in')
+fig1
+dev.off()
+```
+
+
+## Fig 2
+
+```{r}
+month <- df_yrmd[[70]]$time %>% unique
+cores_linkers <- cores_linkers %>% dplyr::group_by(time) %>% dplyr::mutate(efficient_linker = ifelse(betweenness_step == max(betweenness_step), 1,0))
+core <- cores_linkers %>% ungroup %>%  filter(time == month & efficient_linker== 1)
+
+net <- df_yrmd[[70]]
+net <- graph_from_data_frame(net[, c("X1", "X2")])
+net <- igraph::simplify(net)
+net <- net - which(!as.numeric(V(net)$name) %in% core$dst_deltagernr)
+ad_coreness <- data.frame(dst_deltagernr = V(net)$name %>% as.numeric())
+ad_coreness <- left_join(ad_coreness, core %>% ungroup %>% select(dst_deltagernr, coreness, coreness_std, top50_private, top500_private))
+V(net)$coreness     <- ad_coreness$coreness
+V(net)$coreness_std <- ad_coreness$coreness_std
+V(net)$rank         <- ifelse(ad_coreness$top50_private == 1, "Top 50", ifelse(ad_coreness$top500_private == 1, "Top 500", NA))
+e <- get.edgelist(net) %>% data.frame
+e <- left_join(e  %>% mutate(X1 = as.numeric(X1)) , core %>% ungroup %>% select(dst_deltagernr, coreness, top50_private, top500_private)%>% dplyr::rename(ego_coreness = coreness, ego_top50_private = top50_private, ego_top500_private = top500_private), by = c("X1" = "dst_deltagernr"))
+e <- left_join(e  %>% mutate(X2 = as.numeric(X2)) , core %>% ungroup %>% select(dst_deltagernr, coreness, top50_private, top500_private)%>% dplyr::rename(alter_coreness = coreness, alter_top50_private = top50_private, alter_top500_private = top500_private), by = c("X2" = "dst_deltagernr"))
+
+lay <- pbapply::pblapply(1, function(x) layout_with_fr(net))
+
+
+edge_core <- apply(e %>% select(ego_coreness,alter_coreness), 1, min)
+edge.coords             <- edge.coord(net, lay[[1]])
+edge.aes                <- data.frame(x = edge.coords$start.x,
+                                      y = edge.coords$start.y,
+                                      xend = edge.coords$slut.x,
+                                      yend = edge.coords$slut.y,
+                                      coreness = edge_core)
+edge.aes <- edge.aes[order(edge.aes$coreness),]
+
+vertex.coords           <- as.data.frame(vertex.coord(net, lay[[1]]))
+vertex.aes              <- data.frame(x = vertex.coords$x,
+                                      y = vertex.coords$y, 
+                                      coreness = V(net)$coreness)
+vertex.aes <- vertex.aes[order(vertex.aes$coreness),]
+
+
+baseplot <- ggplot() + theme_bw() + theme(axis.line=element_blank(),axis.text.x=element_blank(),
+                                          axis.text.y=element_blank(),axis.ticks=element_blank(),
+                                          axis.title.x=element_blank(),
+                                          axis.title.y=element_blank(),
+                                          panel.background=element_blank(),panel.border=element_blank(),panel.grid.major=element_blank(),
+                                          panel.grid.minor=element_blank(),plot.background=element_blank())  
+library(ggnewscale)  
+full <- baseplot + geom_segment(data = edge.aes, aes(x = x, y =y, xend = xend, yend =yend), alpha = 0.3, size = 0.05, color = "grey60")
+full <- full + geom_point(data = vertex.aes, aes(x = x, y =y), alpha = 1, size = 2, color = "grey40", fill = "grey40")
+
+ps <- lapply(c(1, 20, 23, max(vertex.aes$coreness)), function(z) {
+  back.edge  <- edge.aes %>% filter(coreness < z)
+  front.edge <- edge.aes %>% filter(coreness >= z) 
+  back.vertex  <- vertex.aes %>% filter(coreness < z)
+  front.vertex <- vertex.aes %>% filter(coreness >= z) 
+  if(nrow(back.edge) > 0) {
+    tmp <- baseplot + geom_segment(data = back.edge, aes(x = x, y =y, xend = xend, yend =yend), color = "grey85", alpha = 0.2, size = 0.05)
+    tmp <- tmp + geom_point(data = back.vertex, aes(x = x, y =y), color = "grey70", fill = "grey70", size = .9) 
+    tmp <- tmp + geom_segment(data = front.edge, aes(x = x, y =y, xend = xend, yend =yend), color = "grey45", alpha = 0.3, size = 0.05)  
+    tmp <- tmp + geom_point(data = front.vertex, aes(x = x, y =y), color = "grey30", fill = "grey30", size = 1) 
+  }else{
+    tmp <-  baseplot + geom_segment(data = front.edge, aes(x = x, y =y, xend = xend, yend =yend), color = "grey45", alpha = 0.3, size = 0.05)  
+    tmp <- tmp + new_scale_color() + geom_point(data = front.vertex, aes(x = x, y =y), color = "grey30", fill = "grey30", size = 1) 
+  }
+  tmp})
+
+ps[[1]] <- ps[[1]] + ggplot2::labs(caption = "K-score >= 7.5 (minimum)\n", title = "2.a.a") + theme(plot.caption = element_text(family = "serif", size = 14, hjust = 0.5), plot.title = element_text(size = 20, family = "serif", face = "bold"))
+ps[[2]] <- ps[[2]] + ggplot2::labs(caption = "K-score >= 20\n", title = "2.a.b") + theme(plot.caption = element_text(family = "serif", size = 14, hjust = 0.5), plot.title = element_text(size = 20, family = "serif", face = "bold"))
+ps[[3]] <- ps[[3]] + ggplot2::labs(caption = "K-score >= 23\n", title = "2.a.c") + theme(plot.caption = element_text(family = "serif", size = 14, hjust = 0.5), plot.title = element_text(size = 20, family = "serif", face = "bold"))
+ps[[4]] <- ps[[4]] + ggplot2::labs(caption = paste0("K-score  = ", max(vertex.aes$coreness), " (maximum)\n"),title = "2.a.d") + theme(plot.caption = element_text(family = "serif", size = 14, hjust = 0.5), plot.title = element_text(size = 20, family = "serif", face = "bold"))
+
+
+coreness_decomp <- cores_linkers %>% filter(efficient_linker == 1)
+coreness_decomp <- coreness_decomp %>% select(dst_deltagernr, time, coreness, coreness_std) %>% group_by(time) %>% dplyr::mutate(total = n()) %>% group_by(time, coreness_std, total) %>% dplyr::summarise(n = n()) %>% arrange(time, -coreness_std)
+coreness_decomp <- coreness_decomp %>% group_by(time) %>% dplyr::mutate(n_cum = cumsum(n)) %>% dplyr::mutate(total_sh = n_cum / total)
+
+figure2b <- ggplot(coreness_decomp) + geom_point(aes(x = coreness_std, y = total_sh), color = "black", alpha = 0.1, size = .1) + geom_smooth(aes(x = coreness_std, y = total_sh), color = "black") + xlab("Coreness")+ ylab("") + theme_bw() + guides(color = "none", linetype = "none") + scale_y_continuous(name = "fraction of efficient directors", breaks = seq(0,1, by = .250), limits = c(0,1), labels = scales::percent_format(1)) + tt + sc 
+
+dat <- cores_linkers %>% dplyr::group_by(time) %>% dplyr::summarise(size = sum(in_core == 1), max_coreness = max(coreness))
+figure2c <- ggplot(data = dat, aes(x = as.Date(time), y = max_coreness*10)) + geom_line(aes(linetype ="Max coreness")) + geom_line(aes(y=  size, linetype = "Size")) +tt + sc + scale_y_continuous(sec.axis = sec_axis(~./10, name = "Max coreness\n"), name = "\nSize", limits = c(0,400)) + ggplot2::labs(x = "Months", y = "Core size", linetype = "") + scale_linetype_manual(values = c(2,1)) + theme(legend.position = "bottom")  
+
+ps[[5]] <- figure2b +ggplot2::labs(title = "2.b.a") + 
+  theme(plot.title = element_text(size = 20, family = "serif", face = "bold")) +
+  scale_y_continuous(name = "fraction of efficient interlockers", breaks = seq(0,1, by = .250), limits = c(0,1), labels = scales::percent_format(1)) 
+ps[[6]] <- figure2c +ggplot2::labs(title = "2.b.b") + 
+  theme(plot.title = element_text(size = 20, family = "serif", face = "bold")) +
+  theme(legend.position = c(0.25, 0.25))
+
+ps <- lapply(ps, function(x) x + ggtitle(""))
+
+p2 <- egg::ggarrange(plots = ps, nrow = 3, draw = F, labels = c("a1", "a2", "a3", "a4", "b1", "b2"), label.args = list(gp=grid::gpar(fontsize = 18, fontfamily = "serif", fontface = "bold"), x = unit(1, "line"), hjust = 0), heights = c(1,1,.5))
+
+
+png(file = "output/figure files/fig2.png", res = 300, width = 9, height = 11, units = 'in')
+p2
+dev.off()
+
+```
+
+## Fig 3
+
+```{r}
+# Makine october 2015 networks:
+role_data_yr_md  <- role_data_yr_md %>% filter(substr(year_md, 1, 4) %>% as.numeric() %in% 2010:2015)
+role_data_yr_md  <- role_data_yr_md %>% filter(!black_list)
+role_data_yr_md  <- role_data_yr_md %>% dplyr::mutate(DST_deltagernr = as.numeric(DST_deltagernr), year_md = as.character(year_md)) %>% left_join(., cores_linkers %>% dplyr::mutate(year_md = as.character(time), dst_deltagernr = as.numeric(as.character(dst_deltagernr)), in_core), by = c("DST_deltagernr" = "dst_deltagernr", "year_md" = "year_md"))
+role_data_yr_md  <- role_data_yr_md %>% select(DST_deltagernr, cvrnr, cvrnr_koncern, year_md, pca1_rank_not_black, pca1_rank_koncern, efficient_linker, in_core, trepart_exec, Arbejdsgivere, DI, Corporatism, Stat, Commission, executive, executive_koncern,chair, ever_fagf_man1, ever_arbg_man1, ever_elected)
+
+role_data_yr_md  <- role_data_yr_md %>% group_by(cvrnr_koncern, year_md) %>% mutate(boards_withingr = length(unique(cvrnr)))
+
+role_data_yr_md$gov_com <- ifelse(role_data_yr_md$Commission == 1|role_data_yr_md$Corporatism == 1| role_data_yr_md$Stat == 1, 1, 0)
+role_data_yr_md$bus_com <- ifelse(role_data_yr_md$Arbejdsgivere == 1|role_data_yr_md$DI == 1, 1, 0)
+
+oct2015 <- role_data_yr_md %>% filter(year_md == "2015-10-01")
+oct2015 <- oct2015 %>% ungroup %>% group_by(DST_deltagernr) %>% 
+  dplyr::mutate(top500 = any(pca1_rank_not_black <=500, na.rm = T), 
+                top500_linker = length(unique(cvrnr[pca1_rank_not_black <=500])) > 1)
+
+# Top500
+bi_adj <- xtabs(data = oct2015 %>% 
+                  filter(pca1_rank_not_black <=500) %>% 
+                  select(DST_deltagernr, cvrnr),
+                ~DST_deltagernr + cvrnr, sparse = T)
+
+adj    <- bi_adj %*% t(bi_adj)
+net500 <- graph_from_adjacency_matrix(adj, mode = "undirected" ,weighted = NULL, diag = F)
+V(net500)$linker <- left_join(data.frame(name = V(net500)$name %>% as.numeric()) , oct2015 %>% select(name = DST_deltagernr, top500_linker) %>% distinct()) %>% pull(top500_linker)
+
+# Top500 linkers
+bi_adj <- xtabs(data = oct2015 %>% 
+                  filter(pca1_rank_not_black <=500 & top500_linker) %>% 
+                  select(DST_deltagernr, cvrnr), 
+                ~DST_deltagernr + cvrnr, sparse = T)
+
+adj    <- bi_adj %*% t(bi_adj)
+net500_linkers <- graph_from_adjacency_matrix(adj, mode = "undirected" ,weighted = NULL, diag = F)
+V(net500_linkers)$core <- left_join(data.frame(name = V(net500_linkers)$name %>% as.numeric()) , oct2015 %>% select(name = DST_deltagernr, in_core) %>% distinct()) %>% pull(in_core)
+
+
+# All directors
+bi_adj <- xtabs(data = oct2015 %>% 
+                  select(DST_deltagernr, cvrnr), 
+                ~DST_deltagernr + cvrnr, sparse = T)
+
+adj    <- bi_adj %*% t(bi_adj)
+all    <- graph_from_adjacency_matrix(adj, mode = "undirected" ,weighted = NULL, diag = F)
+V(all)$core <- left_join(data.frame(name = V(all)$name %>% as.numeric()) , oct2015 %>% select(name = DST_deltagernr, in_core) %>% distinct()) %>% pull(in_core)
+V(all)$core[is.na(V(all)$core)] <- 0
+
+# Network core
+bi_adj <- xtabs(data = oct2015 %>% 
+                  filter(in_core ==1) %>% 
+                  select(DST_deltagernr, cvrnr), 
+                ~DST_deltagernr + cvrnr, sparse = T)
+
+adj    <- bi_adj %*% t(bi_adj)
+core   <- graph_from_adjacency_matrix(adj, mode = "undirected" ,weighted = NULL, diag = F)
+V(core)$linker <- left_join(data.frame(name = V(core)$name %>% as.numeric()) , oct2015 %>% select(name = DST_deltagernr, top500_linker) %>% distinct()) %>% pull(top500_linker)
+
+
+# lay_all <- layout_with_fr(all, grid = "nogrid")
+# lay_all <- norm_coords(lay_all, ymin = -1, ymax = 1, xmin = -1, xmax =1)
+# save(lay_all, file = "output/layout_evileyes.Rda")
+load("output/layout_evileyes.Rda")
+
+
+p_all <- ggraph(all, layout = lay_all) + 
+  #  geom_edge_link0(width =0.1, alpha = 0.8, color = "grey90") +
+  geom_node_point(size = 0.01, color = "grey75", alpha = 0.7,  aes(filter = core != 1)) + 
+  geom_node_point(size = 0.1, color = "black", aes(filter = core == 1)) + 
+  theme_graph()
+
+lay_core <- layout_with_fr(core, grid = "nogrid")
+lay_core <- norm_coords(lay_core, ymin = -1, ymax = 1, xmin = -1, xmax =1)
+p_core <- ggraph(core, layout = lay_core) + 
+  geom_edge_link0(width =0.1, alpha = 0.4, color = "grey80") +
+  geom_node_point(size = 2, color = "black", shape = 21, fill = "white", aes(filter = !linker)) + 
+  geom_node_point(size = 2, color = "black", shape = 21, fill = "black", aes(filter = linker)) +
+  theme_graph()
+
+
+lay_500 <- layout_with_fr(net500, grid = "nogrid")
+lay_500 <- norm_coords(lay_500, ymin = -1, ymax = 1, xmin = -1, xmax =1)
+p_net500 <- ggraph(net500, layout = lay_500) + 
+  geom_edge_link0(width = 0.1, alpha = 0.4, color = "grey80") +
+  geom_node_point(size = 1, color = "black", shape = 21, fill = "white", aes(filter = !linker)) + 
+  geom_node_point(size = 1, color = "black", shape = 21, fill = "black", aes(filter = linker)) +
+  theme_graph()
+
+lay_500_linkers <- layout_with_fr(net500_linkers, grid = "nogrid")
+lay_500_linkers <- norm_coords(lay_500_linkers, ymin = -1, ymax = 1, xmin = -1, xmax =1)
+p_net500_linkers <- ggraph(net500_linkers, layout = lay_500_linkers) + 
+  geom_edge_link0(width = 0.1, alpha = 0.5, color = "grey70") +
+  geom_node_point(size = 2, color = "black", shape = 21, fill = "white", aes(filter = core != 1)) + 
+  geom_node_point(size = 2, color = "black", shape = 21, fill = "black", aes(filter = core == 1)) +
+  theme_graph()
+
+
+
+
+p_net500 <- p_net500 + ggtitle("Top 500 companies") + theme_graph(title_family = "serif", title_size = 18, plot_margin = margin(10, 10, 10, 10)) + theme(plot.title = element_text(hjust = 0.5))
+
+p_net500 <- p_net500 + geom_curve(aes(x = -1, y = -.5, xend = -.95, yend = -1), size = 1, arrow = arrow(length = unit(0.03, "npc")))
+
+p_all    <- p_all + ggtitle("All companies") + theme_graph(title_family = "serif", title_size = 18, plot_margin = margin(10, 10, 10, 10)) + theme(plot.title = element_text(hjust = 0.5))
+p_all    <- p_all + geom_curve(aes(x = -1, y = -.5, xend = -.95, yend = -1), size = 1, arrow = arrow(length = unit(0.03, "npc")))
+
+p_net500_linkers <- p_net500_linkers + ggtitle('"Inner circle"') + theme_graph(title_family = "serif", title_face = "plain", title_size = 12, plot_margin = margin(10, 10, 10, 10))
+p_core <- p_core + ggtitle('"Network core"') + theme_graph(title_family = "serif", title_face = "plain", title_size = 12, plot_margin = margin(10, 10, 10, 10))
+
+png(file = "output/figure files/fig3a.png", res = 300, width = 4, height = 4, units = 'in')
+p_net500
+dev.off()
+png(file = "output/figure files/fig3b.png", res = 300, width = 4, height = 4, units = 'in')
+p_all
+dev.off()
+png(file = "output/figure files/fig3c.png", res = 300, width = 4, height = 4, units = 'in')
+p_net500_linkers
+dev.off()
+png(file = "output/figure files/fig3d.png", res = 300, width = 4, height = 4, units = 'in')
+p_core
+dev.off()
+
+```
+
+## Fig 4
+
+```{r}
+firm_2015 <- firm_data %>% ungroup() %>% filter(year ==2015)
+firm_2015 <- firm_2015 %>% filter(!black_list) %>% select(cvrnr, pca1_rank_not_black, gf_ansatte_inklejer, gf_oms, gf_egul) %>% pivot_longer(cols = c("gf_ansatte_inklejer", "gf_oms", "gf_egul"), names_to = "resource", values_to = "value")
+firm_2015 <- firm_2015 %>% group_by(resource) %>% dplyr::mutate(value_rel = value / sum(value))
+firm_2015 <- firm_2015 %>% dplyr::group_by(resource) %>% dplyr::arrange(pca1_rank_not_black) %>% dplyr::mutate(val_rel_cum = cumsum(value_rel), firm = 1:n())
+firm_2015$resource <- factor(firm_2015$resource, levels = c("gf_egul", "gf_oms", "gf_ansatte_inklejer"), labels = c("Assets", "Revenue", "Employment"))
+
+fig4 <- ggplot(firm_2015, aes(y = val_rel_cum, x=log10(pca1_rank_not_black), color = resource, fill = resource)) + 
+  geom_area(position = "identity", alpha = 0.3) + 
+  scale_x_continuous(name = "Firm rank (log-scale)", 
+                     breaks = c(0:5), 
+                     labels = c("1", "10", "100", "1,000", "10,000", "100,000")) + 
+  scale_y_continuous(breaks = seq(0,1,.1), name = "Cummulative share of total", labels = scales::label_percent()) + 
+  scale_color_discrete(name="") + 
+  scale_fill_discrete(name="") + 
+  theme_bw(base_family = "serif") + sc +
+  theme(legend.position = c(.2,.8), legend.text = element_text(size =12, family = "serif"))
+
+png(file = "output/figure files/fig4.png", res = 300, width = 4, height = 4, units = 'in')
+fig4
+dev.off()
+```
+
+## Fig 5
+
+```{r}
+coreness_decomp_g$type0 <- NA
+coreness_decomp_g$type1 <- NA
+coreness_decomp_g$type2 <- NA
+
+coreness_decomp_g$type0 <- ifelse(grepl("business_pol", coreness_decomp_g$type), "Business political activity", "Tripartite")
+coreness_decomp_g$type1[grepl("tre_any", coreness_decomp_g$type)] <- "All tripartite"
+coreness_decomp_g$type1[grepl("tre_union", coreness_decomp_g$type)] <- "Labor union"
+coreness_decomp_g$type1[grepl("tre_business", coreness_decomp_g$type)] <-"Business interest org."
+coreness_decomp_g$type1[grepl("tre_pol", coreness_decomp_g$type)] <- "Elected politician"
+coreness_decomp_g$type1[grepl("business_pol_any", coreness_decomp_g$type)] <- "All committees"
+coreness_decomp_g$type1[grepl("business_pol_business_int", coreness_decomp_g$type)] <- "Business interest org."
+coreness_decomp_g$type1[grepl("business_pol_gov", coreness_decomp_g$type)] <- "Government"
+
+coreness_decomp_g$type2[grepl("Tripartite", coreness_decomp_g$type0)] <- ifelse(grepl("_know_", coreness_decomp_g$type[grepl("Tripartite", coreness_decomp_g$type0)]), "On board with tripartite director", "Tripartite director")
+coreness_decomp_g$type2[grepl("political activity", coreness_decomp_g$type0)] <- ifelse(grepl("_know_", coreness_decomp_g$type[grepl("political activity", coreness_decomp_g$type0)]), "On board with committee director", "Committee director")
+
+coreness_decomp_g$line <- grepl("All ",coreness_decomp_g$type1)
+
+coreness_decomp_g$type2 <- factor(coreness_decomp_g$type2, levels = c("Tripartite director", "On board with tripartite director", "Committee director","On board with committee director" ))
+
+tre <- ggplot(coreness_decomp_g %>% filter(type2 == "Tripartite director" & type0 == "Tripartite" & !grepl("All",type1))) + 
+  geom_smooth(aes(x = coreness_std, y = share, color = type1), size = 1.5, method = "loess") + 
+  xlab("Coreness") + 
+  ylab("Remaining / Inital share") + theme_bw() + 
+  guides(linetype = "none", color = guide_legend(override.aes = list(fill = NA), title = ""), size = "none") + 
+  coord_cartesian(ylim = c(0.9,4)) + 
+  scale_color_manual(values = c( "Labor union"="#de2d26","Business interest org." = "#3182bd", "Elected politician" ="#c51b8a")) + 
+  scale_size_manual(values = c(NA,.5)) + tt + 
+  theme(legend.position = c(.3,.8), legend.text = element_text(family="serif", size = 12), legend.background = element_rect(fill = "transparent"), legend.key = element_rect(fill = "transparent")) + sc + 
+  theme(legend.position = c(.3,.8))
+
+committee <- ggplot(coreness_decomp_g %>% filter(type1 == "Government", type2 == "Committee director", type0 == "Business political activity" & !grepl("All",type1))) + 
+  geom_smooth(aes(x = coreness_std, y = share, color = type1), size = 1.5, method = "loess") + 
+  xlab("Coreness") + 
+  ylab("") + theme_bw() + 
+  guides(linetype = "none", color = "none", size = "none") + 
+  coord_cartesian(ylim = c(0.9,4)) + 
+  scale_color_manual(values = c("black")) + 
+  scale_size_manual(values = c(NA,.5)) + tt + sc
+
+committee_b <- ggplot(coreness_decomp_g %>% filter(type1 == "Business interest org.", type2 == "Committee director", type0 == "Business political activity" & !grepl("All",type1))) + 
+  geom_smooth(aes(x = coreness_std, y = share, color = type1), size = 1.5, method = "loess") + 
+  xlab("Coreness") + 
+  ylab("") + theme_bw() + 
+  guides(linetype = "none", color = "none", size = "none") + 
+  coord_cartesian(ylim = c(0.9,4)) + 
+  scale_color_manual(values = c("black")) + 
+  scale_size_manual(values = c(NA,.5)) + tt + sc
+
+fig5  <- list(tre + xlab("") + theme(plot.margin = margin(t=1, unit ="cm")), 
+              committee+ theme(plot.margin = margin(t=1, unit ="cm")), 
+              committee_b + xlab("") + theme(plot.margin = margin(t=1, unit ="cm")))
+
+fig5  <- egg::ggarrange(plots = fig5, nrow = 1, labels = c("a. Tripartite\n", "b. Government committee member\n", "c. Business committee member\n"), label.args = list(gp=grid::gpar(fontsize = 16, fontfamily = "serif", fontface = "bold"), x = unit(1, "line"), hjust = 0), draw = F)
+
+png(file = "output/figure files/fig5.png", res = 300, width = 12, height = 4, units = 'in')
+fig5
+dev.off()
+
+```
+
+## Fig 6
+
+```{r}
+library(readxl)
+library(dplyr)
+library(readxl)
+library(tidyverse)
+#library(hrbrthemes)
+library(ggpubr)
+library(plotly)
+theme <- theme(axis.text.x = element_text(color = "grey20", angle=60,size = 17, hjust = 1, vjust = 1, face = "plain"),
+               axis.text.y = element_text(color = "grey20", size = 17, hjust = 1, vjust = 0, face = "plain"),  
+               axis.title.x = element_text(color = "grey20", size = 20, hjust = .5, vjust = 0, face = "bold"),
+               axis.title.y = element_text(color = "grey20", size = 20, hjust = .5, vjust = .5, face = "plain"),
+               title =element_text(size=17, face='bold'),
+               legend.text=element_text(size=15),
+               legend.title=element_blank(),
+               strip.text.x = element_text(size = 16, colour = "grey20"),
+               strip.text.y = element_text(size = 16, colour = "grey20"),
+               plot.margin = margin(0.5,0.5,1,0.5, "cm"))
+dodge <- .45 # for consistancy between layers
+
+setwd('~/YOURPATH')
+##PREPARE AND EXCEL SHEET WITH THE PREDICTED PROBABILITIES FROM THE govcom_rank_interaction_sep25.csv produced from the stata .do-file
+data <- read_xlsx("margins.xlsx", sheet = "margins_cleaned")
+data$model <- as.factor(data$model)
+data$model <- factor(data$model, levels = c("Univariate","Multivariate","Political controls","Firm controls","Director controls","All controls"))
+data$variable <- as.factor(data$variable)
+data$variable <- factor(data$variable, levels = c("Network core","Top 50 Executive",
+                                            "Top 50 Chair","Top 50 Ordinary"))
+data$estimate <- as.numeric(data$estimate)
+data$lower <- as.numeric(data$lower)
+data$upper <- as.numeric(data$upper)
+
+##FIGURE 6 - RANK CORENESS INTERACTION
+data <- read_xlsx("regtable_new.xlsx", sheet = "interaction2")
+data$estimate <- as.numeric(data$estimate)
+data$upper <- as.numeric(data$upper)
+data$lower <- as.numeric(data$lower)
+data$coreness <- as.factor(data$coreness)
+data$unit <- as.factor(data$unit)
+data$unit <- factor(data$unit, levels = c("Company rank", "Corporate group rank", 
+                                          "Corporate group rank only small companies"))
+data$rank <- as.factor(data$rank)
+data$rank <- factor(data$rank, levels = c("1-50", "51-500", "501-5000", "5001-"))
+levels(data$rank) <- list(`Top 1-50 Board`  = "1-50",
+                          `Top 51-500 Board`  = "51-500",
+                          `Top 501-5000 Board`  = "501-5000",
+                          `Top 5001+ Board`  = "5001-")    
+###separate just firm rank
+ggplot(data, aes(x = coreness, y = estimate)) +
+  geom_path(group=1,linetype="dashed") +
+  geom_point(size=2) +
+  geom_errorbar(aes(ymin = lower, ymax = upper), width = 0.3) +
+  scale_y_continuous(breaks = c(seq(0.0,0.25,by=0.05)), limits=c(0,0.25), 
+                     minor_breaks=c(seq(0.0,0.25,by=0.01))) +
+  geom_hline(yintercept = 0,colour="black") +
+  theme_bw() +
+  xlab("Coreness") + ylab("Predicted probability\n") +
+  theme(plot.title = element_text(hjust = 0.5)) +  
+  facet_grid(cols = vars(rank), rows=vars(unit),labeller = label_wrap_gen(width=20)) + theme
+
+```
+
+## Fig 7
+
+```{r}
+# Load necessary libraries
+library(ggplot2)
+library(dplyr)
+library(reshape2)
+library(haven)
+library(tidyr)
+library(ggpubr)
+setwd("~YOURPATH")
+
+#read the tabcomp data generated from the stata .do file:
+freq_df <- as.data.frame(read_dta("tabcomp3.dta"))
+#calcualte share of director in network core and government committes by industry and industry firm-type:
+freq_df$share_ind_firm_dir_core_govcom  <- round((freq_df$n_dir_ind_firm_core_govcom/freq_df$n_dir_ind_firm_tot),digits=2)
+freq_df$share_ind_firm_dir_core_govcom[freq_df$share_ind_firm_dir_core_govcom == 0] <- NA
+freq_df$share_ind_dir_core_govcom  <- round((freq_df$n_dir_ind_firm_core_govcom/freq_df$n_dir_ind_tot),digits=3)
+freq_df$share_ind_dir_core_govcom[freq_df$share_ind_dir_core_govcom == 0] <- NA
+#subset data to relevant variables
+freq_df <- select(freq_df, c("sector_koncern",
+                             "firm_class",
+                             "n_dir_ind_firm_core_govcom",
+                             "n_dir_ind_firm_exe_core_govcom",
+                             "share_ind_firm_dir_core_govcom",
+                             "share_ind_dir_core_govcom"))
+#rename columns
+colnames(freq_df) <- c("Industry", "FirmType", "Frequency", "Frequency2", "ShareIndustryFirmType", "ShareIndustry")
+
+freq_df$FirmType <- as.factor(freq_df$FirmType)
+levels(freq_df$FirmType) <- c("Very large company",
+                              "Small subs. in\nv. large firm",
+                              "Large company",
+                              "Small subs. in\nlarge firms",
+                              "Small companies + small\nsubs. in small firms")
+freq_df$Industry <- as.factor(freq_df$Industry)
+freq_df$Industry <- factor(freq_df$Industry, levels = c("Industry, raw materials etc.",
+                                                        "Agriculture etc.",
+                                                        "Construction",
+                                                        "Wholesale, retail, transportation",
+                                                        "Real estate activities",
+                                                        "Financial service activities",
+                                                        "Insurance, reinsurance and pension funding",
+                                                        "Business services",
+                                                        "Information and comm.",
+                                                        "Education, scientific research and development",
+                                                        "Human health and public service",
+                                                        "Arts, entertainment and recreation",
+                                                        "Activities of holding companies",
+                                                        "Unknown sector"
+))
+levels(freq_df$Industry) <- c("Manufacturing and extraction",
+                              "Agriculture",
+                              "Construction",
+                              "Sales and transportation",
+                              "Real estate",
+                              "Financial services",
+                              "Insurance and pensions",
+                              "Business services",
+                              "Information services",
+                              "R&D and education",
+                              "Health and social services",
+                              "Entertainment and hospitality",
+                              "Holding companies",
+                              "Unknown sector")
+
+freq_df$Frequency <- round(freq_df$Frequency/72)
+freq_df$Frequency2 <- round(freq_df$Frequency2/72)
+
+#standardize variables:
+freq_df2 <- freq_df %>% mutate_at(c("Frequency", "Frequency2",
+                          "ShareIndustryFirmType",
+                          "ShareIndustry"), ~(scale(.) %>% as.vector))
+
+
+freq_df2 <- freq_df2 %>% 
+  pivot_longer(
+    cols = `Frequency`:`ShareIndustry`, 
+    names_to = "Variable",
+    values_to = "Value2"
+  )
+
+
+freq_df <- freq_df %>% 
+  pivot_longer(
+    cols = `Frequency`:`ShareIndustry`, 
+    names_to = "Variable",
+    values_to = "Value"
+  )
+
+freq_df <- merge(freq_df,freq_df2)
+
+##reorder and rename levels of Variable:
+freq_df$Variable <- as.factor(freq_df$Variable)
+table(freq_df$Variable)
+
+freq_df$Variable <- factor(freq_df$Variable, levels = c("Frequency","Frequency2",
+                                                        "ShareIndustryFirmType",
+                                                    "ShareIndustry"))
+
+freq_df$Variable2 <- recode(freq_df$Variable, Frequency = "Frequency",
+                          Frequency2 = "Frequency",
+       ShareIndustryFirmType = "Share",
+       ShareIndustry = "Share",)
+
+levels(freq_df$Variable) <- c("Core directors in committee",
+                              "Core executive directors in committee",
+                              "Industry-company type's directors\nin network core and committee",
+                              "Industry's directors\nin network core and committee")
+
+
+
+fig7 <- ggplot(freq_df, aes(FirmType, Industry, fill = Value2)) + 
+  geom_tile(colour="gray90", size=1.5, stat="identity") + 
+  geom_text(data=freq_df, aes(FirmType, Industry, label = Value), color="black", size=rel(4)) +
+  scale_fill_gradient(name=NULL,low = "white", high = "dodgerblue", space = "Lab", na.value = "gray90", guide = "colourbar") +
+  scale_x_discrete(expand = c(0, 0), position = "top") +
+  scale_y_discrete(expand = c(0, 0), limits=rev) +
+  xlab("") + 
+  ylab("") +
+  scale_x_discrete(position = "bottom") +
+  theme(plot.title=element_text(size=17,face="bold"),
+        strip.text = element_text(size=13),
+        axis.title.y=element_blank(),
+        axis.text.x = element_text(angle = 270, vjust = 0.5, hjust = 0),
+        panel.grid.major = element_blank(),
+        panel.grid.minor = element_blank(),
+        panel.border = element_rect(fill=NA,color="gray90", size=0.5, linetype="solid"),
+        axis.line = element_blank(),
+        axis.ticks = element_blank(),
+        panel.background = element_rect(fill="gray90"),
+        plot.background = element_rect(fill="gray90"),
+        axis.text = element_text(color="black", size=14),
+        legend.position="none") +
+  facet_grid(. ~ Variable2 + Variable )
+fig7
+```
+
+# Table 1a and 1b
+
+```{r}
+table_data <- role_data_yr_md %>% group_by(DST_deltagernr, year_md) %>% dplyr::summarise(in_core = unique(in_core), trepart_exec = unique(trepart_exec), ever_fagf_man = unique(ever_fagf_man1), ever_arbg_man = unique(ever_arbg_man1), ever_elected = unique(ever_elected),
+                                                                                         gov_com = unique(gov_com),
+                                                                                         bus_com = unique(bus_com),
+                                                                                         n_top50gr = length(unique(cvrnr[pca1_rank_koncern <= 50])),
+                                                                                         top50gr_ex = unique(executive_koncern),
+                                                                                         n_top50 = length(unique(cvrnr[pca1_rank_not_black <= 50])),
+                                                                                         top50_ex =  unique(executive),
+                                                                                         top50_chair =  unique(chair),
+                                                                                         boards_withintop50gr = any(boards_withingr > 1 & pca1_rank_koncern <= 50),
+                                                                                         n_top500gr = length(unique(cvrnr[pca1_rank_koncern <= 500])),
+                                                                                         n_top500 = length(unique(cvrnr[pca1_rank_not_black <= 500])),
+                                                                                         boards_withintop500gr = any(boards_withingr > 1 & pca1_rank_koncern <= 500)) 
+
+table_data$any_linker50 <- table_data$n_top50 > 1 | table_data$n_top50gr > 1 | table_data$boards_withintop50gr
+table_data$any_linker500 <- table_data$n_top500 > 1 | table_data$n_top500gr > 1 | table_data$boards_withintop500gr
+
+all_dir <- nrow(table_data) / 72
+core_dir <- nrow(table_data %>% filter(in_core == 1)) / 72
+
+table_data <- table_data %>% select(in_core, n_top50gr, top50gr_ex, n_top50, top50_ex, top50_chair, any_linker50, boards_withintop50gr,
+                                    n_top500gr,  n_top500, any_linker500, boards_withintop500gr, trepart_exec, gov_com,bus_com, ever_fagf_man, ever_arbg_man, ever_elected)
+
+table_data <- table_data %>% mutate(union_leader = ifelse(trepart_exec == "Union", 1, 0), 
+                                    bus_leader  = ifelse(trepart_exec == "Business association", 1, 0),
+                                    politician = ifelse(trepart_exec == "Politician", 1, 0),
+                                    prev_union_leader = ifelse(ever_fagf_man == "Union", 1, 0),
+                                    prev_bus_leader = ifelse(ever_arbg_man == "Business association", 1, 0),
+                                    prev_politician = ifelse(ever_elected == 1, 1, 0)) %>% select(-trepart_exec, -ever_arbg_man, -ever_fagf_man, -ever_elected)
+
+table_data$all <- 1
+table_data_c <- table_data %>% filter(in_core == 1)
+set <- c("all", "gov_com", "bus_com", "union_leader", "bus_leader", "politician", "prev_union_leader", "prev_bus_leader", "prev_politician")
+#######
+#Top 50
+#######
+all50_var <- pbapply::pblapply(set, function(x) {
+  tmp <- table_data %>% filter(get(x) == 1)
+  data.frame(set = x, 
+             all = round(nrow(tmp) /72 ,0), 
+             `Top50 group` = round(sum(tmp$n_top50gr >0) / 72, 0), 
+             `Top50 group exec.` = round(sum(tmp$n_top50gr >0 & tmp$top50gr_ex == "Executive top 50 koncern", na.rm = T) / 72, 0), 
+             `Top50 firm` = round(sum(tmp$n_top50 >0) / 72, 0),
+             `Top50 firm exec` = round(sum(tmp$n_top50 >0 & tmp$top50_ex == "Executive top 50", na.rm = T) / 72, 0), 
+             `Top50 firm chair` = round(sum(tmp$n_top50 >0 & tmp$top50_chair == "Chair top 50", na.rm = T) / 72, 0),
+             `linkers:` = round(sum(tmp$any_linker50) / 72,0), 
+             `Top50 firm linker`= round(sum(tmp$n_top50 > 1) /72, 0), 
+             `Top50 group linker` = round(sum(tmp$n_top50gr > 1) / 72,0), 
+             `Within top50 group linker` = round(sum(tmp$boards_withintop50gr)/72, 0),
+             check.names = F)
+})
+
+
+core50_var <- pbapply::pblapply(set, function(x) {
+  tmp <- table_data_c %>% filter(get(x) == 1)
+  data.frame(set = x, 
+             all = round(nrow(tmp) /72 ,0), 
+             `Top50 group` = round(sum(tmp$n_top50gr >0) / 72, 0), 
+             `Top50 group exec.` = round(sum(tmp$n_top50gr >0 & tmp$top50gr_ex == "Executive top 50 koncern", na.rm = T) / 72, 0), 
+             `Top50 firm` = round(sum(tmp$n_top50 >0) / 72, 0),
+             `Top50 firm exec` = round(sum(tmp$n_top50 >0 & tmp$top50_ex == "Executive top 50", na.rm = T) / 72, 0), 
+             `Top50 firm chair` = round(sum(tmp$n_top50 >0 & tmp$top50_chair == "Chair top 50", na.rm = T) / 72, 0), 
+             `linkers:` = round(sum(tmp$any_linker50) / 72,0), 
+             `Top50 firm linker`= round(sum(tmp$n_top50 > 1) /72, 0), 
+             `Top50 group linker` = round(sum(tmp$n_top50gr > 1) / 72,0), 
+             `Within top50 group linker` = round(sum(tmp$boards_withintop50gr)/72, 0),
+             check.names = F)
+})
+
+
+all500_var <- pbapply::pblapply(set, function(x) {
+  tmp <- table_data %>% filter(get(x) == 1)
+  data.frame(set = x, 
+             all = round(nrow(tmp) /72 ,0), 
+             `Top500 group` = round(sum(tmp$n_top500gr >0) / 72, 0), 
+             `Top500 group exec.` = round(sum(tmp$n_top500gr >0 & tmp$top50gr_ex %in% c("Executive top 500 koncern", "Executive top 50 koncern"), na.rm = T) / 72, 0), 
+             `Top500 firm` = round(sum(tmp$n_top500 >0) / 72, 0),
+             `Top500 firm exec` = round(sum(tmp$n_top500 >0 & tmp$top50_ex %in% c("Executive top 500", "Executive top 50"), na.rm = T) / 72, 0),
+             `Top500 firm chair` = round(sum(tmp$n_top500 >0 & tmp$top50_chair %in% c("Chair top 500", "Chair top 50"), na.rm = T) / 72, 0),
+             `linkers:` = round(sum(tmp$any_linker500) / 72,0), 
+             `Top500 firm linker`= round(sum(tmp$n_top500 > 1) /72, 0), 
+             `Top500 group linker` = round(sum(tmp$n_top500gr > 1) / 72,0), 
+             `Within top500 group linker` = round(sum(tmp$boards_withintop500gr)/72, 0),
+             check.names = F)
+})
+
+core500_var <- pbapply::pblapply(set, function(x) {
+  tmp <- table_data_c %>% filter(get(x) == 1)
+  data.frame(set = x, 
+             all = round(nrow(tmp) /72 ,0),  
+             `Top500 group` = round(sum(tmp$n_top500gr >0) / 72, 0), 
+             `Top500 group exec.` = round(sum(tmp$n_top500gr >0 & tmp$top50gr_ex %in% c("Executive top 500 koncern", "Executive top 50 koncern"), na.rm = T) / 72, 0), 
+             `Top500 firm` = round(sum(tmp$n_top500 >0) / 72, 0),
+             `Top500 firm exec` = round(sum(tmp$n_top500 >0 & tmp$top50_ex  %in% c("Executive top 500", "Executive top 50"), na.rm = T) / 72, 0), 
+             `Top500 firm chair` = round(sum(tmp$n_top500 >0 & tmp$top50_chair  %in% c("Chair top 500", "Chair top 50"), na.rm = T) / 72, 0),
+             `linkers:` = round(sum(tmp$any_linker500) / 72,0), 
+             `Top500 firm linker`= round(sum(tmp$n_top500 > 1) /72, 0), 
+             `Top500 group linker` = round(sum(tmp$n_top500gr > 1) / 72,0), 
+             `Within top500 group linker` = round(sum(tmp$boards_withintop500gr)/72, 0),
+             check.names = F)
+})
+
+names(all50_var) <- set
+names(core50_var) <- set
+names(all500_var) <- set
+names(core500_var) <- set
+all50_var <- bind_rows(all50_var, .id = "set")
+core50_var <- bind_rows(core50_var, .id = "set")
+all500_var <- bind_rows(all500_var, .id = "set")
+core500_var <- bind_rows(core500_var, .id = "set")
+
+d50 <- list(all50_var, core50_var)
+d500 <- list(all500_var, core500_var)
+names(d50)  <- c("All directors", "Core members")
+names(d500) <- c("All directors", "Core members")
+
+d50 <- bind_rows(d50, .id = "subset")
+d500 <- bind_rows(d500, .id = "subset")
+
+r1_50_all <- d50[d50$set == "all" & d50$subset == "All directors", 3:ncol(d50)]
+r1_50_core <- d50[d50$set == "all" & d50$subset == "Core members", 3:ncol(d50)]
+
+d50_pct <- d50 %>% group_by(subset) %>% mutate(across(.cols = -c(set), ~./.[1]))
+d500_pct <- d500 %>% group_by(subset) %>% mutate(across(.cols = -c(set), ~./.[1]))
+
+d50_pct[d50$set == "all",] <- d50[d50$set == "all",]
+d500_pct[d500$set == "all",] <- d500[d500$set == "all",]
+
+write.csv(d50, "output/table1a_top50.csv")
+write.csv(d500, "output/table1b_top500.csv")
+write.csv(d50_pct, "output/table1a_top50_procent.csv")
+write.csv(d500_pct, "output/table1b_top500_procent.csv")
+```
+
+
+# Appendix figures
+
+```{r}
+load("data/rank_reduced_cores.Rda")
+load("data/top_500_rank_reduced_cores.Rda")
+load("data/efficiency_treshold_test.Rda")
+
+```
+
+
+## Figure A1
+```{r}
+
+rank <- reduced_cores %>% filter(method == "ranked") %>% split(., f = .$Month)
+rank <- pbapply::pblapply(rank, function(x) {
+  core_full_name <- x %>% filter(sample == "1") %>% filter(coreness == max(coreness)) %>% pull(Name)
+  x    <- x %>% split(., f = .$sample)
+  x    <- lapply(x, function(y) { 
+    tmp_core <- y %>% filter(coreness == max(coreness)) %>% pull(Name)
+    data.frame(sample = unique(y$sample), Month = unique(y$Month), method = unique(y$method), overlap = length(intersect(tmp_core, core_full_name)) / length(core_full_name))
+  }) %>% bind_rows
+  x
+}) %>% bind_rows
+
+rand <- reduced_cores %>% filter(method == "random") %>% split(., f = .$Month)
+rand <- pbapply::pblapply(rand, function(x) {
+  core_full_name <- x %>% filter(sample == "1") %>% filter(coreness == max(coreness)) %>% pull(Name)
+  x    <- x %>% split(., f = .$sample)
+  x    <- lapply(x, function(y) { 
+    tmp_core <- y %>% filter(coreness == max(coreness)) %>% pull(Name)
+    data.frame(sample = unique(y$sample), Month = unique(y$Month), method = unique(y$method), overlap = length(intersect(tmp_core, core_full_name)) / length(core_full_name))
+  }) %>% bind_rows
+  x
+}) %>% bind_rows
+overlap <- bind_rows(rank, rand)
+dat <- reduced_cores %>% group_by(method, sample, Month) %>% dplyr::summarise(core_size = sum(coreness == max(coreness)), efficient_linkers = length(unique(Name[!is.na(coreness)])))
+
+dat <- left_join(dat, overlap)
+
+dat <- dat %>% pivot_longer(cols = core_size:overlap, names_to = "variable", values_to = "value") %>% mutate(sample = as.numeric(sample))
+dat$value[is.na(dat$value)] <- 0
+
+
+p1a  <- ggplot(data = dat %>% filter(variable == "efficient_linkers" & method == "random")) + 
+  geom_point(aes(x = sample, y = value), alpha = pointalpha,  size = pointsize) +  geom_line(aes(x = sample, y = value, group = Month), alpha = linealpha, lwd = linewd) +scale_x_continuous(breaks = seq(1,10, 1)) + xlab("") + ylab("Local brokers") +ggtitle("Random sampling") + tt + sc + xlab("") + theme(axis.text.x = element_blank(), axis.title.x = element_blank(), plot.title =  element_text(size = 16))
+
+p1b  <- ggplot(data = dat %>% filter(variable == "efficient_linkers" & method == "ranked")) + 
+  geom_point(aes(x = sample, y = value), alpha = pointalpha,  size = pointsize) +  geom_line(aes(x = sample, y = value, group = Month), alpha = linealpha, lwd = linewd) + scale_x_continuous(breaks = seq(1,10, 1), labels = c("Full", "90%", "80%", "70%", "60%", "50%", "40%", "30%", "20%", "10%")) + xlab("Sample size") + ylab("Local brokers") +ggtitle("Ranked sampling") + tt + sc + xlab("") + theme(plot.title = element_text(size = 16))
+
+p2a  <- ggplot(data = dat %>% filter(variable == "core_size" & method == "random")) + 
+  geom_point(aes(x = sample, y = value),alpha = pointalpha,  size = pointsize) + geom_line(aes(x = sample, y = value, group = Month), alpha = linealpha, lwd = linewd) + scale_x_continuous(breaks = seq(1,10, 1)) + xlab("") + ylab("Network core") +ggtitle("") + tt + sc  + theme(axis.text.x = element_blank(), axis.title.x = element_blank())
+
+p2b  <- ggplot(data = dat %>% filter(variable == "core_size" & method == "ranked")) + 
+  geom_point(aes(x = sample, y = value),alpha = pointalpha, size = pointsize) + geom_line(aes(x = sample, y = value, group = Month), alpha = linealpha, lwd = linewd) + scale_x_continuous(breaks = seq(1,10, 1), labels = c("Full", "90%", "80%", "70%", "60%", "50%", "40%", "30%", "20%", "10%")) + xlab("Sample size") + ylab("Network core") +ggtitle("") + tt + sc
+
+p3a  <- ggplot(data = dat %>% filter(variable == "overlap" & method == "random")) + 
+  geom_point(aes(x = sample, y = value), alpha = pointalpha,  size = pointsize) + geom_line(aes(x = sample, y = value, group = Month), alpha = linealpha, lwd = linewd) +scale_x_continuous(breaks = seq(1,10, 1)) + xlab("") + ylab("Overlap with full sample core") +ggtitle("") + tt + sc + xlab("") + scale_y_continuous(labels = scales::label_percent()) + theme(axis.text.x = element_blank(), axis.title.x = element_blank())
+
+p3b  <- ggplot(data = dat %>% filter(variable == "overlap" & method == "ranked")) + 
+  geom_point(aes(x = sample, y = value), alpha = pointalpha, size = pointsize) + geom_line(aes(x = sample, y = value, group = Month), alpha = linealpha, lwd = linewd) + scale_x_continuous(breaks = seq(1,10, 1), labels = c("Full", "90%", "80%", "70%", "60%", "50%", "40%", "30%", "20%", "10%")) + xlab("Sample size") + ylab("Overlap with full sample core") +ggtitle("") + tt + sc + xlab("") + scale_y_continuous(labels = scales::label_percent())
+
+figA1 <- list(p1a, p2a, p3a, p1b, p2b, p3b)
+
+p <- egg::ggarrange(plots = figA1, nrow = 2, draw = F, labels = c("a.", "b.", "c.", "", "", ""), label.args = list(gp=grid::gpar(fontsize = 16, fontfamily = "serif", fontface = "bold"), x = unit(1, "line"), hjust = 0))
+
+png(file = "output/figure files/fig_A1.png", res = 300, width = 11, height = 7, units = 'in')
+p
+dev.off()
+```
+
+## Figure A2
+```{r}
+
+rank <- top500_reduced_cores %>% split(., f = .$Month)
+
+rank <- pbapply::pblapply(rank, function(x) {
+  core_full_name <- x %>% filter(sample == "1") %>% filter(coreness == max(coreness)) %>% pull(Name)
+  x    <- x %>% split(., f = .$sample)
+  x    <- lapply(x, function(y) { 
+    tmp_core <- y %>% filter(coreness == max(coreness)) %>% pull(Name)
+    data.frame(sample = unique(y$sample), Month = unique(y$Month), overlap = length(intersect(tmp_core, core_full_name)) / length(core_full_name))
+  }) %>% bind_rows
+  x
+}) %>% bind_rows
+
+dat <- top500_reduced_cores %>% group_by(sample, Month) %>% dplyr::summarise(core_size = sum(coreness == max(coreness)), efficient_linkers = length(unique(Name[!is.na(coreness)])))
+
+dat <- left_join(dat, rank)
+
+dat <- dat %>% pivot_longer(cols = core_size:overlap, names_to = "variable", values_to = "value") %>% mutate(sample = as.numeric(sample))
+dat$value[is.na(dat$value)] <- 0
+
+p1  <- ggplot(data = dat %>% filter(variable == "efficient_linkers")) + geom_point(aes(x = sample, y = value), alpha = pointalpha, size = pointsize) +  geom_line(aes(x = sample, y = value, group = Month), alpha = linealpha, lwd = linewd) + scale_x_continuous(minor_breaks = seq(1,21, 1), breaks = seq(1,21, 2), labels = seq(0, 1000, 100)) + xlab("Sample size") + ylab("Local brokers") +ggtitle("Removing highest ranked firms") + tt + sc + xlab("") + ylim(c(0,2000))
+
+p2  <- ggplot(data = dat %>% filter(variable == "core_size")) + geom_point(aes(x = sample, y = value), alpha = pointalpha, size = pointsize) +  geom_line(aes(x = sample, y = value, group = Month), alpha = linealpha, lwd = linewd) + scale_x_continuous(minor_breaks = seq(1,21, 1), breaks = seq(1,21, 2), labels = seq(0, 1000, 100)) + xlab("Firm rank") + ylab("Network core") +ggtitle("") + tt + sc 
+
+p3  <- ggplot(data = dat %>% filter(variable == "overlap")) + geom_point(aes(x = sample, y = value), alpha = pointalpha, size = pointsize) +  geom_line(aes(x = sample, y = value, group = Month), alpha = linealpha, lwd = linewd) + scale_x_continuous(minor_breaks = seq(1,21, 1), breaks = seq(1,21, 2), labels = seq(0, 1000, 100)) + xlab("Sample size") + ylab("Overlap with full sample core") +ggtitle("") + tt + sc + xlab("") + scale_y_continuous(labels = scales::label_percent())
+
+figA2 <- list(p1, p2, p3)
+figA2 <- lapply(figA2, function(x) x + theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust =1)) + labs(title =""))
+
+p <- egg::ggarrange(plots = figA2, nrow = 1, draw = F, labels = c("a.", "b.", "c."), label.args = list(gp=grid::gpar(fontsize = 16, fontfamily = "serif", fontface = "bold"), x = unit(1, "line"), hjust = 0))
+
+png(file = "output/figure files/fig_A2.png", res = 300, width = 12, height = 4, units = 'in')
+p
+dev.off()
+
+```
+
+## Figure A3
+
+```{r}
+size                        <- cores_tresh_test_c %>% ungroup %>% group_by(efficiency.treshold, Month) %>% dplyr::summarise(eff_l = n(), size = sum(coreness == max(coreness))) %>% dplyr::group_by(Month) %>% dplyr::mutate(rel_deviation = ifelse(!is.na(size),(size - size[efficiency.treshold == "1"]) / size[efficiency.treshold == "1"], NA))
+size$size[is.na(size$size)] <- 0
+
+size$efficiency.treshold    <- as.numeric(size$efficiency.treshold)
+size$mo                     <- substr(size$Month, 6,7)
+size$yr                     <- substr(size$Month, 1,4)
+
+rank <- cores_tresh_test_c %>% split(., f = .$Month)
+
+rank <- pbapply::pblapply(rank, function(x) {
+  core_full_name <- x %>% filter(efficiency.treshold == 1) %>% filter(coreness == max(coreness)) %>% pull(Name)
+  x              <- x %>% split(., f = .$efficiency.treshold)
+  x <- lapply(x, function(y) {
+    tmp_core <- y %>% filter(coreness == max(coreness)) %>% pull(Name)
+    data.frame(efficiency.treshold = unique(y$efficiency.treshold), Month = unique(y$Month), overlap = length(intersect(tmp_core, core_full_name)) / length(core_full_name))
+  }) %>% bind_rows
+  x
+}) %>% bind_rows
+
+dat <- cores_tresh_test_c %>% group_by(efficiency.treshold, Month) %>% dplyr::summarise(core_size = sum(coreness == max(coreness)))
+dat <- left_join(dat, rank)
+dat <- dat %>% pivot_longer(cols = core_size:overlap, names_to = "variable", values_to = "value") %>% mutate(efficiency.treshold = as.numeric(efficiency.treshold))
+
+
+linealpha  <- 0.03
+linewd     <- 0.65
+pointalpha <- 0.09
+pointsize  <- 1.3
+
+p0 <- ggplot(data =size) + 
+  geom_point(aes(x= efficiency.treshold, y = eff_l), alpha = pointalpha, size = pointsize) + 
+  geom_line( aes(x= efficiency.treshold, y = eff_l, group = Month), alpha = linealpha, lwd = linewd) + 
+  theme_bw() + scale_x_continuous(name = "", breaks = seq(0.5, 1.2,0.1), limits = c(0.7, 1.2)) + 
+  ylab("") + 
+  ylim(c(0,max(size$eff_l[size$efficiency.treshold >= 0.7]))) + 
+  ggtitle("") + tt + sc + 
+  xlab("") + 
+  theme(axis.text.x = element_blank())
+
+p1 <- ggplot(data =size) + 
+  geom_point(aes(x= efficiency.treshold, y = size), alpha = pointalpha, size = pointsize) + 
+  geom_line( aes(x= efficiency.treshold, y = size, group = Month), alpha = linealpha, lwd = linewd) + 
+  theme_bw() + scale_x_continuous(name = "", breaks = seq(0.5, 1.2,0.1), limits = c(0.7, 1.2)) + 
+  ylab("") + scale_y_continuous(breaks = seq(0, 600, 100), limits = c(0,max(size$size[size$efficiency.treshold >= 0.7]))) +
+  ggtitle("") + tt + sc + 
+  xlab("") + 
+  theme(axis.text.x = element_blank())
+p2 <- ggplot(data = dat %>% filter(variable == "overlap")) + 
+  geom_point(aes(x = efficiency.treshold, y = value), alpha = pointalpha, size = pointsize) + 
+  geom_line(aes(x=efficiency.treshold, y = value, group = Month), alpha = linealpha, lwd = linewd) + 
+  scale_x_continuous(name = "Efficiency threshold", breaks = seq(0.5, 1.2,0.1), limits = c(0.7, 1.2)) + 
+  labs(x = "", y = "", title = "") + 
+  ggtitle("") + 
+  scale_y_continuous(labels = scales::label_percent()) + tt + sc
+
+figA3 <- egg::ggarrange(plots = list(p0, p1, p2), nrow = 3, labels = c("Local brokers\n", "Network core\n", "Overlap with treshold=1 result\n"), label.args = list(gp=grid::gpar(fontsize = 12, fontfamily = "serif", fontface = "bold"), x = unit(1, "line"), hjust = 0), draw = F)
+png(file = "output/figure files/fig_A3.png", res = 300, width = 10, height = 8, units = 'in')
+figA3
+dev.off()
+```
+
+## Figure A4
+
+```{r}
+cores_tresh_test_c <- left_join(cores_tresh_test_c %>% mutate(Name = as.numeric(Name)), 
+                                cores_linkers %>% ungroup %>% 
+                                  select(time, dst_deltagernr, is_union, is_business, is_politician, is_business_pol_government) %>% 
+                                  mutate(time = as.character(time)), 
+                                by = c("Name" = "dst_deltagernr", "Month" = "time"))
+
+c_coreness_tresh <- split(cores_tresh_test_c, f = cores_tresh_test_c$Month) 
+
+c_coreness_tresh <- pbapply::pblapply(c_coreness_tresh, function(x){
+  x_spl <- split(x, f = x$efficiency.treshold)
+  lapply(x_spl, function(x) {
+    tmp <- unique(x$coreness) %>% sort
+    tmp_tr <-lapply(tmp, function(i) {
+      x %>% filter(coreness >= i) %>% dplyr::summarise(share_tre_union = sum(is_union, na.rm =T), 
+                                                       share_tre_business = sum(is_business, na.rm =T), 
+                                                       share_tre_pol = sum(is_politician, na.rm =T), 
+                                                       share_business_pol_gov = sum(is_business_pol_government, na.rm =T),
+                                                       total = length(unique(Name)), coreness_tresh = i)
+    }) %>% bind_rows()
+    
+  }) %>% bind_rows(,.id = "tresh")
+})
+
+coreness_decomp_tresh   <- c_coreness_tresh %>% bind_rows(., .id = "month")
+
+coreness_decomp_tresh   <- coreness_decomp_tresh %>% dplyr::group_by(month, tresh) %>% dplyr::mutate(coreness_std = (coreness_tresh- min(coreness_tresh))/ (max(coreness_tresh)- min(coreness_tresh)))
+
+coreness_decomp_tresh   <- coreness_decomp_tresh %>% dplyr::mutate(across(contains("share"), ~ .x / total, .names = '{col}_pct')) 
+
+coreness_decomp_tresh_g <- coreness_decomp_tresh %>% dplyr::group_by(month, tresh) %>% dplyr::mutate(across(matches("share_.*_pct"), ~ .x / .x[coreness_std == 0], .names = '{col}_std'))
+
+coreness_decomp_tresh_g <- coreness_decomp_tresh_g %>% select(month, tresh, coreness_std, contains("_std")) %>% pivot_longer(cols =  matches("share_.*_std"), names_to = "type", values_to = "share") 
+
+coreness_decomp_tresh_g$type0 <- NA
+coreness_decomp_tresh_g$type1 <- NA
+coreness_decomp_tresh_g$type2 <- NA
+
+coreness_decomp_tresh_g$type0 <- ifelse(grepl("business_pol", coreness_decomp_tresh_g$type), "Business political activity", "Tripartite")
+coreness_decomp_tresh_g$type1[grepl("tre_union", coreness_decomp_tresh_g$type)] <- "Labor union"
+coreness_decomp_tresh_g$type1[grepl("tre_business", coreness_decomp_tresh_g$type)] <-"Business interest org."
+coreness_decomp_tresh_g$type1[grepl("tre_pol", coreness_decomp_tresh_g$type)] <- "Elected politician"
+coreness_decomp_tresh_g$type1[grepl("business_pol_gov", coreness_decomp_tresh_g$type)] <- "Government"
+coreness_decomp_tresh_g$tresh <- as.numeric(coreness_decomp_tresh_g$tresh)
+coreness_decomp_tresh_g$tresh1 <- coreness_decomp_tresh_g$tresh == 1
+
+
+# Union leaders
+df_u <- coreness_decomp_tresh_g %>% filter(type1 == "Labor union" & !tresh %in% c(0.5, 0.6))
+x    <- split(df_u, df_u$tresh) 
+labelInfo <- lapply(x, function(t) {
+  data.frame(
+    predAtMax = loess(data = t, share ~ coreness_std, span = 0.8) %>% predict(newdata = data.frame(coreness_std =1))
+    , max = max(t$coreness_std))
+}) %>% bind_rows(,.id = "tresh")
+labelInfo$label <- as.numeric(labelInfo$tresh)
+union <- ggplot(df_u) + geom_smooth(aes(x = coreness_std, y = share, group = as.character(tresh), linetype = !tresh1, order =!tresh1), size = 1.5, color = "#de2d26", method = "loess", se = F) +xlab("Coreness")+ ylab("Remaining / Inital share") + theme_bw() +  ggtitle("Labor union") + tt + sc + coord_cartesian(ylim =c(0.8,4)) + guides(color = "none") + ggrepel::geom_label_repel(data = labelInfo, aes(x = max, y = predAtMax, label = label, nudge_x = 10), size = 3.5, family = "serif") + guides(linetype = "none") + theme(axis.text.x = element_blank(), axis.title.x = element_blank())
+
+# Business interest leaders
+df_b <- coreness_decomp_tresh_g %>% filter(type1 == "Business interest org." & !tresh %in% c(0.5, 0.6))
+x    <- split(df_b, df_b$tresh) 
+labelInfo <- lapply(x, function(t) {
+  data.frame(
+    predAtMax =loess(data = t, share ~ coreness_std, span = 0.8) %>% predict(newdata = data.frame(coreness_std =1))
+    , max = max(t$coreness_std))
+}) %>% bind_rows(,.id = "tresh")
+labelInfo$label <- as.numeric(labelInfo$tresh)
+bus <- ggplot(df_b) + geom_smooth(aes(x = coreness_std, y = share, group = as.character(tresh), linetype = !tresh1, order =!tresh1), size = 1.5, color = "#3182bd", method = "loess", se = F) +xlab("Coreness")+ ylab("Remaining / Inital share") + theme_bw() +  ggtitle("Business interest org.") + tt + sc + coord_cartesian(ylim =c(0.8,4)) + guides(color = "none") + ggrepel::geom_label_repel(data = labelInfo, aes(x = max, y = predAtMax, label = label, nudge_x = 10), size = 3.5, family = "serif") + guides(linetype = "none")  + theme(axis.text.x = element_blank(), axis.title.x = element_blank(), axis.text.y = element_blank(), axis.title.y = element_blank())
+
+# Politicans
+df_p <- coreness_decomp_tresh_g %>% filter(type1 == "Elected politician" & !tresh %in% c(0.5, 0.6))
+x    <- split(df_p, df_p$tresh) 
+labelInfo <- lapply(x, function(t) {
+  data.frame(
+    predAtMax =loess(data = t, share ~ coreness_std, span = 0.8) %>% predict(newdata = data.frame(coreness_std =1))
+    , max = max(t$coreness_std))
+}) %>% bind_rows(,.id = "tresh")
+labelInfo$label <- as.numeric(labelInfo$tresh)
+pol <- ggplot(df_p) + geom_smooth(aes(x = coreness_std, y = share, group = as.character(tresh), linetype = !tresh1, order =!tresh1), size = 1.5, color = "#c51b8a", method = "loess", se = F) +xlab("Coreness")+ ylab("Remaining / Inital share") + theme_bw() +  ggtitle("Elected politician") + tt + sc + coord_cartesian(ylim =c(0.8,3)) + guides(color = "none") + ggrepel::geom_label_repel(data = labelInfo, aes(x = max, y = predAtMax, label = label, nudge_x = 10), size = 3.5, family = "serif") + guides(linetype = "none")
+
+# Government commision membership
+df_g <- coreness_decomp_tresh_g %>% filter(type1 == "Government" & !tresh %in% c(0.5, 0.6))
+x    <- split(df_g, df_g$tresh) 
+labelInfo <- lapply(x, function(t) {
+  data.frame(
+    predAtMax =loess(data = t, share ~ coreness_std, span = 0.8) %>% predict(newdata = data.frame(coreness_std =1))
+    , max = max(t$coreness_std))
+}) %>% bind_rows(,.id = "tresh")
+labelInfo$label <- as.numeric(labelInfo$tresh)
+gov <- ggplot(df_g) + geom_smooth(aes(x = coreness_std, y = share, group = as.character(tresh), linetype = !tresh1, order =!tresh1), size = 1.5, color = "grey40", method = "loess", se = F) +xlab("Coreness")+ ylab("Remaining / Inital share") + theme_bw() +  ggtitle("Government committee") + tt + sc + coord_cartesian(ylim =c(0.8,3)) + guides(color = "none") + ggrepel::geom_label_repel(data = labelInfo, aes(x = max, y = predAtMax, label = label, nudge_x = 10), size = 3.5, family = "serif") + guides(linetype = "none") + theme( axis.text.y = element_blank(), axis.title.y = element_blank())
+
+figA4 <- egg::ggarrange(plots = list(union, bus, pol, gov), nrow = 2, draw =F)
+png(file = "output/figure files/fig_A4.png", res = 300, width = 8, height = 8, units = 'in')
+figA4
+dev.off()
+```
+
